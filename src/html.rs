@@ -89,7 +89,15 @@ fn untranslatable(node: &NodeRef) -> bool {
         || node.has_class("notranslate")
 }
 
+/// How deep [`inline_inside`] looks: an inline element nested deeper is taken
+/// as a block, which keeps a hostile page linear to read.
+const MAX_INLINE_DEPTH: usize = 32;
+
 fn kind(node: &NodeRef) -> Kind {
+    kind_within(node, MAX_INLINE_DEPTH)
+}
+
+fn kind_within(node: &NodeRef, depth: usize) -> Kind {
     let name = name_of(node);
     let name = name.as_str();
     if SKIPPED.contains(&name) {
@@ -105,18 +113,24 @@ fn kind(node: &NodeRef) -> Kind {
     if untranslatable(node) {
         return if inline { Kind::Atomic } else { Kind::Skip };
     }
-    if inline && inline_inside(node) {
+    if inline && inline_inside(node, depth) {
         Kind::Inline
     } else {
         Kind::Block
     }
 }
 
-/// Whether everything inside `node` can sit in a line of text.
-fn inline_inside(node: &NodeRef) -> bool {
-    node.children().iter().all(|child| {
-        !child.is_element() || matches!(kind(child), Kind::Inline | Kind::Atomic | Kind::Break)
-    })
+/// Whether everything inside `node` can sit in a line of text, looking
+/// `depth` levels down at most.
+fn inline_inside(node: &NodeRef, depth: usize) -> bool {
+    depth > 0
+        && node.children().iter().all(|child| {
+            !child.is_element()
+                || matches!(
+                    kind_within(child, depth - 1),
+                    Kind::Inline | Kind::Atomic | Kind::Break
+                )
+        })
 }
 
 /// ASCII whitespace, the only kind HTML collapses.
@@ -448,6 +462,44 @@ impl Page {
         head.append_html(links);
     }
 
+    /// Change the CSS of `style` attributes and `<style>` elements:
+    /// `rewrite(css)` returns the new CSS, or `None` to leave it.
+    pub fn rewrite_styles(&self, rewrite: &dyn Fn(&str) -> Option<String>) {
+        for node in self.doc.select("[style]").nodes() {
+            let Some(css) = node.attr("style") else {
+                continue;
+            };
+            if let Some(new) = rewrite(&css) {
+                node.set_attr("style", &new);
+            }
+        }
+        for style in self.doc.select("style").nodes() {
+            if let Some(new) = rewrite(&style.text()) {
+                style.set_text(new);
+            }
+        }
+    }
+
+    /// Change the page's own address (`<link rel="canonical">`,
+    /// `<meta property="og:url">`): `rewrite(url)` returns the new one, or
+    /// `None` to leave it.
+    pub fn rewrite_own_address(&self, rewrite: &dyn Fn(&str) -> Option<String>) {
+        for link in self.doc.select("link[rel=canonical][href]").nodes() {
+            if let Some(new) = link.attr("href").and_then(|url| rewrite(&url)) {
+                link.set_attr("href", &new);
+            }
+        }
+        for meta in self
+            .doc
+            .select("meta[property=\"og:url\"][content]")
+            .nodes()
+        {
+            if let Some(new) = meta.attr("content").and_then(|url| rewrite(&url)) {
+                meta.set_attr("content", &new);
+            }
+        }
+    }
+
     /// Change the code of the inline scripts (those without `src`):
     /// `rewrite(code)` returns the new code, or `None` to leave it.
     pub fn rewrite_inline_scripts(&self, rewrite: &dyn Fn(&str) -> Option<String>) {
@@ -527,6 +579,9 @@ struct Prepared {
     plain: String,
     lead: bool,
     trail: bool,
+    /// Offsets in `plain` no sentence crosses (a `<br>`, two links side by
+    /// side).
+    breaks: Vec<usize>,
     sentences: Vec<Sentence>,
 }
 
@@ -589,6 +644,9 @@ fn gather(node: &NodeRef, stack: &[usize], prepared: &mut Prepared) {
         }
         return;
     }
+    if node.is_element() && name_of(node) == "br" {
+        prepared.breaks.push(prepared.plain.len());
+    }
     // Code, and words not to translate (a brand), are read by the model for
     // the sentence to make sense and to find their place, then kept as they are.
     let read = node.is_element()
@@ -614,6 +672,100 @@ fn segment(text: &str) -> Vec<crate::segment::Span> {
     crate::segment::Segmenter::sentences(&segmenter, text)
 }
 
+/// Where two sibling elements meet with nothing between them
+/// (`<a>Home</a><a>Blog</a>`), no sentence runs across; nor between links
+/// only a space apart in a fragment made of links alone (a menu). Links in a
+/// sentence ("Buy the <a>red</a> <a>car</a>") stay in it.
+fn sibling_breaks(prepared: &mut Prepared) {
+    let worded: Vec<&Piece> = prepared
+        .pieces
+        .iter()
+        .filter(|piece| !piece.range.is_empty())
+        .collect();
+    let mut breaks = Vec::new();
+    for pair in worded.windows(2) {
+        let (before, after) = (pair[0], pair[1]);
+        let split = before
+            .stack
+            .iter()
+            .zip(&after.stack)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let siblings = split < before.stack.len() && split < after.stack.len();
+        if siblings && before.range.end == after.range.start {
+            breaks.push(after.range.start);
+        }
+    }
+    let menu = worded.iter().all(|piece| {
+        piece
+            .stack
+            .first()
+            .is_some_and(|&top| prepared.elements[top].name == "a")
+            || prepared.plain[piece.range.clone()]
+                .chars()
+                .all(|c| c == ' ')
+    });
+    for triple in worded.windows(3).filter(|_| menu) {
+        let (before, gap, after) = (triple[0], triple[1], triple[2]);
+        let blank =
+            gap.atomic.is_none() && prepared.plain[gap.range.clone()].chars().all(|c| c == ' ');
+        let link = |piece: &Piece| {
+            piece.stack.len() > gap.stack.len()
+                && piece.stack[..gap.stack.len()] == gap.stack[..]
+                && prepared.elements[piece.stack[gap.stack.len()]].name == "a"
+        };
+        if blank && link(before) && link(after) {
+            breaks.push(gap.range.end);
+        }
+    }
+    prepared.breaks.extend(breaks);
+    prepared.breaks.sort_unstable();
+    prepared.breaks.dedup();
+}
+
+/// The sentences of a fragment: the segmenter's, cut at the breaks, and
+/// joined where an element kept whole spans two (code holding a ". ").
+fn sentence_ranges(prepared: &Prepared) -> Vec<Range<usize>> {
+    let plain = &prepared.plain;
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for span in segment(plain) {
+        let mut start = span.start;
+        let cuts = prepared
+            .breaks
+            .iter()
+            .copied()
+            .filter(|&at| span.start < at && at < span.end)
+            .chain(std::iter::once(span.end));
+        for end in cuts {
+            let text = &plain[start..end];
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let offset = text.len() - text.trim_start().len();
+                ranges.push(start + offset..start + offset + trimmed.len());
+            }
+            start = end;
+        }
+    }
+    for piece in &prepared.pieces {
+        if piece.atomic.is_none() || piece.range.is_empty() {
+            continue;
+        }
+        let overlapping: Vec<usize> = ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, range)| range.start < piece.range.end && piece.range.start < range.end)
+            .map(|(index, _)| index)
+            .collect();
+        if let (Some(&first), Some(&last)) = (overlapping.first(), overlapping.last()) {
+            if first < last {
+                let joined = ranges[first].start..ranges[last].end;
+                ranges.splice(first..=last, std::iter::once(joined));
+            }
+        }
+    }
+    ranges
+}
+
 fn prepare(
     fragment: &str,
     plain_jobs: &mut Vec<String>,
@@ -626,33 +778,46 @@ fn prepare(
         plain: String::new(),
         lead: false,
         trail: false,
+        breaks: Vec::new(),
         sentences: Vec::new(),
     };
     for node in top_nodes(&doc) {
         gather(&node, &[], &mut prepared);
     }
-    // The whitespace around the whole fragment stays outside it.
-    if prepared.plain.ends_with(' ') {
+    sibling_breaks(&mut prepared);
+    // The whitespace around the whole fragment stays outside it, unless an
+    // element without text sits beyond it (`Your name <input>`).
+    let edge = |at: usize| {
+        prepared.pieces.iter().any(|piece| {
+            piece.atomic.is_some() && piece.range.is_empty() && piece.range.start == at
+        })
+    };
+    if prepared.plain.ends_with(' ') && !edge(prepared.plain.len()) {
         prepared.plain.pop();
         prepared.trail = true;
     }
-    if prepared.plain.starts_with(' ') {
+    if prepared.plain.starts_with(' ') && !edge(0) {
         prepared.plain.remove(0);
         prepared.lead = true;
         for piece in &mut prepared.pieces {
             piece.range = piece.range.start.saturating_sub(1)..piece.range.end.saturating_sub(1);
+        }
+        for at in &mut prepared.breaks {
+            *at = at.saturating_sub(1);
         }
     }
     let len = prepared.plain.len();
     for piece in &mut prepared.pieces {
         piece.range = piece.range.start.min(len)..piece.range.end.min(len);
     }
+    for at in &mut prepared.breaks {
+        *at = (*at).min(len);
+    }
 
-    let spans = segment(&prepared.plain);
-    let mut sentences: Vec<Sentence> = spans
-        .iter()
-        .map(|span| Sentence {
-            range: span.start..span.end,
+    let mut sentences: Vec<Sentence> = sentence_ranges(&prepared)
+        .into_iter()
+        .map(|range| Sentence {
+            range,
             job: Job::Keep,
             pieces: Vec::new(),
             anchors: Vec::new(),
@@ -883,51 +1048,46 @@ fn path(elements: &[Element], id: usize) -> Vec<usize> {
 }
 
 /// Give each slot (its source piece) the elements around it in the
-/// translation: each element spans from the first to the last slot that came
-/// from inside it, within its parent and after its previous sibling, so the
-/// output nests and each element appears once.
+/// translation. A slot keeps the elements of its source piece, so no element
+/// is lost; an element then also covers the slots between its first and last
+/// that are plain text of its parent, so that it comes out once where the
+/// words it covered stay together. Where the translation scattered them
+/// among a sibling's, it comes out in parts.
 fn stacks(prepared: &Prepared, slot_pieces: &[usize]) -> Vec<Vec<usize>> {
-    let mut stacks = vec![Vec::new(); slot_pieces.len()];
-    let mut ranges: Vec<Option<(usize, usize)>> = vec![None; prepared.elements.len()];
-    let mut last_end: HashMap<Option<usize>, usize> = HashMap::new();
+    let mut stacks: Vec<Vec<usize>> = slot_pieces
+        .iter()
+        .map(|&piece| prepared.pieces[piece].stack.clone())
+        .collect();
     for (id, element) in prepared.elements.iter().enumerate() {
-        let inside: Vec<usize> = slot_pieces
-            .iter()
-            .enumerate()
-            .filter(|(_, &piece)| prepared.pieces[piece].stack.contains(&id))
-            .map(|(slot, _)| slot)
+        let inside: Vec<usize> = (0..stacks.len())
+            .filter(|&slot| stacks[slot].contains(&id))
             .collect();
         let (Some(&first), Some(&last)) = (inside.first(), inside.last()) else {
             continue;
         };
-        let (mut start, mut end) = (first, last);
-        if let Some(parent) = element.parent {
-            let Some((parent_start, parent_end)) = ranges[parent] else {
-                continue;
-            };
-            start = start.max(parent_start);
-            end = end.min(parent_end);
-        }
-        if let Some(&previous) = last_end.get(&element.parent) {
-            start = start.max(previous + 1);
-        }
-        if start > end {
-            continue;
-        }
-        ranges[id] = Some((start, end));
-        last_end.insert(element.parent, end);
-        let path = path(&prepared.elements, id);
-        for stack in &mut stacks[start..=end] {
-            *stack = path.clone();
+        let parent = element
+            .parent
+            .map(|parent| path(&prepared.elements, parent))
+            .unwrap_or_default();
+        let fillable =
+            (first..=last).all(|slot| stacks[slot].contains(&id) || stacks[slot] == parent);
+        if fillable {
+            let own = path(&prepared.elements, id);
+            for stack in &mut stacks[first..=last] {
+                if !stack.contains(&id) {
+                    *stack = own.clone();
+                }
+            }
         }
     }
     stacks
 }
 
-/// The words of a translation: runs of tokens a word is cut into ("L",
-/// "ingo", "jet"), each the token range and the label most of its tokens
-/// came from (the first one's on a tie). Punctuation stands alone.
-fn words(projection: &Projection) -> Vec<(Range<usize>, usize)> {
+/// The words of a translation, each a token range and its label: tokens a
+/// word is cut into ("L", "ingo", "jet") make one word when most of them
+/// come from an element kept whole (the brand goes back once, whole); other
+/// tokens stay apart, each with its own label. Punctuation stands alone.
+fn words(prepared: &Prepared, projection: &Projection) -> Vec<(Range<usize>, usize)> {
     let mut groups: Vec<Range<usize>> = Vec::new();
     let mut previous_end: Option<char> = None;
     for (index, (range, _)) in projection.tokens.iter().enumerate() {
@@ -949,7 +1109,7 @@ fn words(projection: &Projection) -> Vec<(Range<usize>, usize)> {
     }
     groups
         .into_iter()
-        .map(|group| {
+        .flat_map(|group| {
             let mut counts: Vec<(usize, usize)> = Vec::new();
             for (_, label) in &projection.tokens[group.clone()] {
                 match counts.iter_mut().find(|(seen, _)| seen == label) {
@@ -962,14 +1122,20 @@ fn words(projection: &Projection) -> Vec<(Range<usize>, usize)> {
                 .iter()
                 .find(|(_, count)| *count == best)
                 .map_or(projection.tokens[group.start].1, |(label, _)| *label);
-            (group, label)
+            if prepared.pieces[label].atomic.is_some() {
+                vec![(group, label)]
+            } else {
+                group
+                    .map(|token| (token..token + 1, projection.tokens[token].1))
+                    .collect()
+            }
         })
         .collect()
 }
 
 /// The output of one sentence translated with its alignment.
 fn aligned_items(prepared: &Prepared, projection: &Projection) -> Vec<Item> {
-    let words = words(projection);
+    let words = words(prepared, projection);
     let atomic = |piece: usize| prepared.pieces[piece].atomic.is_some();
     // An element read aloud goes where its words went; the anchors place the
     // others, and those whose words the translation lost.
@@ -990,31 +1156,48 @@ fn aligned_items(prepared: &Prepared, projection: &Projection) -> Vec<Item> {
     let mut slots: Vec<(String, bool, usize)> = Vec::new();
     let mut placed: HashSet<usize> = HashSet::new();
     let mut next_anchor = 0;
-    let mut place = |piece: usize, space: bool, slots: &mut Vec<(String, bool, usize)>| {
-        if placed.insert(piece) {
-            if space {
-                slots.push((" ".to_string(), true, piece));
-            }
-            let html = prepared.pieces[piece].atomic.clone().unwrap_or_default();
-            slots.push((html, false, piece));
+    // An element without text keeps the spaces it had around it.
+    let mut space_after = false;
+    let mut place = |piece: usize,
+                     space: bool,
+                     slots: &mut Vec<(String, bool, usize)>,
+                     space_after: &mut bool| {
+        if !placed.insert(piece) {
+            return;
         }
+        let range = &prepared.pieces[piece].range;
+        let ends_blank = slots
+            .last()
+            .is_none_or(|(html, _, _)| html.ends_with(char::is_whitespace));
+        let before =
+            range.is_empty() && range.start > 0 && prepared.plain[..range.start].ends_with(' ');
+        if (space || before) && !ends_blank {
+            slots.push((" ".to_string(), true, piece));
+        }
+        let html = prepared.pieces[piece].atomic.clone().unwrap_or_default();
+        slots.push((html, false, piece));
+        *space_after = range.is_empty() && prepared.plain[range.start..].starts_with(' ');
     };
     for (group, label) in &words {
         while next_anchor < anchors.len() && anchors[next_anchor].0 <= group.start {
-            place(anchors[next_anchor].1, false, &mut slots);
+            place(anchors[next_anchor].1, false, &mut slots, &mut space_after);
             next_anchor += 1;
         }
         let start = projection.tokens[group.start].0.start;
         let end = projection.tokens[group.end - 1].0.end;
         let word = &projection.text[start..end];
         if atomic(*label) {
-            place(*label, word.starts_with(char::is_whitespace), &mut slots);
+            let space = word.starts_with(char::is_whitespace);
+            place(*label, space, &mut slots, &mut space_after);
         } else {
+            if std::mem::take(&mut space_after) && !word.starts_with(char::is_whitespace) {
+                slots.push((" ".to_string(), true, *label));
+            }
             slots.push((escape_text(word), true, *label));
         }
     }
     for &(_, piece) in &anchors[next_anchor..] {
-        place(piece, false, &mut slots);
+        place(piece, false, &mut slots, &mut space_after);
     }
     let pieces: Vec<usize> = slots.iter().map(|slot| slot.2).collect();
     let stacks = stacks(prepared, &pieces);

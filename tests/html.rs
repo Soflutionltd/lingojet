@@ -203,3 +203,122 @@ fn rare_characters_come_out_whole() {
     assert!(!out.contains("<0x"), "{out}");
     assert!(out.starts_with("Ça"), "{out}");
 }
+
+#[test]
+fn an_element_kept_whole_comes_out_once_even_holding_sentences() {
+    let Some(translation) = en_fr() else { return };
+    for fragment in [
+        r#"Use <code>git commit -m "Fix bug. Add test."</code> to save your work."#,
+        r#"Contact <span translate="no">Acme Corp. Ltd. Europe</span> for help today."#,
+        r#"Hello. <code>Ok! Done. Yes?</code>"#,
+    ] {
+        let out = one(&translation, fragment);
+        let tag = if fragment.contains("<code>") {
+            "<code>"
+        } else {
+            "<span"
+        };
+        assert_eq!(out.matches(tag).count(), 1, "{fragment}\n{out}");
+    }
+}
+
+#[test]
+fn no_inline_element_is_lost_when_the_translation_reorders_words() {
+    let Some(translation) = en_fr() else { return };
+    let fragment =
+        "The <b>quick</b> <i>brown</i> <u>fox</u> <s>jumps</s> over the <mark>lazy</mark> dog.";
+    let out = one(&translation, fragment);
+    for tag in ["<b>", "<i>", "<u>", "<s>", "<mark>"] {
+        assert!(out.contains(tag), "{tag} lost: {out}");
+    }
+    assert_eq!(
+        text_of(&out),
+        translation.translate_long("The quick brown fox jumps over the lazy dog.")
+    );
+    let out = one(
+        &translation,
+        r#"Buy the <a href="/red">red</a> <a href="/car">car</a> now."#,
+    );
+    assert!(
+        out.contains(r#"<a href="/red">"#) && out.contains(r#"<a href="/car">"#),
+        "{out}"
+    );
+    assert_eq!(
+        text_of(&out),
+        translation.translate_long("Buy the red car now.")
+    );
+}
+
+#[test]
+fn links_side_by_side_and_menus_are_translated_link_by_link() {
+    let Some(translation) = en_fr() else { return };
+    let out = one(&translation, r#"<a href="../x">up</a><a href="/">Home</a>"#);
+    assert_eq!(out.matches("<a ").count(), 2, "{out}");
+    assert!(
+        out.ends_with(&format!(
+            r#"<a href="/">{}</a>"#,
+            translation.translate_long("Home")
+        )),
+        "{out}"
+    );
+    let menu = r#"<a href="/about">About us</a> <a href="/blog">Blog</a> <a href="/jobs">Jobs</a>"#;
+    let out = one(&translation, menu);
+    let expected = ["About us", "Blog", "Jobs"]
+        .iter()
+        .zip(["/about", "/blog", "/jobs"])
+        .map(|(text, href)| {
+            format!(
+                r#"<a href="{href}">{}</a>"#,
+                translation.translate_long(text)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn a_line_break_inside_a_link_ends_the_sentence() {
+    let Some(translation) = en_fr() else { return };
+    let out = one(
+        &translation,
+        r#"<a href="/x">First line<br>Second line</a>"#,
+    );
+    assert_eq!(
+        out,
+        format!(
+            r#"<a href="/x">{}<br>{}</a>"#,
+            translation.translate_long("First line"),
+            translation.translate_long("Second line")
+        )
+    );
+}
+
+#[test]
+fn elements_without_text_keep_their_spaces() {
+    let Some(translation) = en_fr() else { return };
+    let out = one(
+        &translation,
+        r#"See <a href="/p"><img src="p.png"></a> now."#,
+    );
+    assert!(
+        out.contains(r#" <a href="/p"><img src="p.png"></a> "#),
+        "{out}"
+    );
+    let out = one(&translation, r#"Your name <input name="n">"#);
+    assert!(out.ends_with(r#" <input name="n">"#), "{out}");
+}
+
+#[test]
+fn deep_nesting_stays_fast() {
+    let depth = 5_000;
+    let html = format!(
+        "<p>{}text{}</p>",
+        "<span>".repeat(depth),
+        "</span>".repeat(depth)
+    );
+    let started = std::time::Instant::now();
+    let units = Page::parse(&html).units();
+    assert_eq!(units.len(), 1);
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}
