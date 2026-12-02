@@ -68,8 +68,8 @@ What a direction weighs, from Mozilla's registry (December 2026):
 | `tiny` | about 17 MB | 0.8 MB | 45 |
 
 - Mozilla releases one architecture per pair: `tiny` where it has no `base-memory` model (Danish, Swedish, Turkish, Hindi and others). Only en-az, en-ta, hu-en and ru-en offer both, so `tiny` is not a smaller option for French, German, Spanish or Italian.
-- The lexical shortlist (`lex.*`, 4.4 to 4.8 MB) is optional. Shared by a batch of sentences, it makes the engine pick wrong words, so leave it out and save the download.
-- Download only the directions a user needs. A mail client reads with `xx-en` and `en-yy` and writes with the reverse: fetch the writing direction the first time it is used. Courly does this, at about 32 MB per language.
+- The lexical shortlist (`lex.*`, 4.4 to 4.8 MB) speeds decoding up. Used to restrict the output vocabulary, it can change a word against full-vocabulary decoding; used as a draft (`greedy_speculative`), the output stays identical to full-vocabulary decoding and the shortlist only adds speed.
+- An application may download only the directions its users need. A mail client reads with `xx-en` and `en-yy` and writes with the reverse, so it can fetch the writing direction the first time it is used.
 - Quality: on Mozilla's COMET benchmark (`evaluation/comet-results.md` in mozilla/firefox-translations-models), the English to French, Spanish, German, Italian and Portuguese models score 1.2 to 2.5 % below Google Translate.
 
 ## Roadmap: help wanted
