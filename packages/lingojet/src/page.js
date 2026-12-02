@@ -302,9 +302,10 @@ export async function translatePage(options) {
 					if (memo.size <= MEMO_MAX) break;
 					memo.delete(key);
 				}
-				for (const { run, read, fragment } of group) {
-					if (unchanged(run, read)) apply(run, /** @type {string} */ (memo.get(fragment)));
-				}
+				// The translations at hand: the memo may have let go of an old one just now.
+				group.forEach(({ run, read }, index) => {
+					if (unchanged(run, read)) apply(run, /** @type {string} */ (translations[index]));
+				});
 				// Its own changes are not news to the observer.
 				observer?.takeRecords();
 			})
