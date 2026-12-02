@@ -2,3 +2,4 @@
 *.bin
 *.spm
 !tests/fixtures/**
+/models

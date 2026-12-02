@@ -6,9 +6,12 @@
 //! the model emits is `▁Bonjour ▁le ▁monde .` = `[16060, 280, 514, 264]` →
 //! "Bonjour le monde." Skips when the vocab is absent.
 
+#[macro_use]
+mod models;
+
 use lingojet::spm::SpmVocab;
 
-const VOCAB_PATH: &str = "../../../data/models/enfr/vocab.enfr.spm";
+const VOCAB_PATH: &str = model_file!("enfr", "vocab.enfr.spm");
 
 fn vocab() -> Option<SpmVocab> {
     std::path::Path::new(VOCAB_PATH)
@@ -19,7 +22,7 @@ fn vocab() -> Option<SpmVocab> {
 #[test]
 fn encodes_source_like_the_trace() {
     let Some(v) = vocab() else {
-        eprintln!("skipping: {VOCAB_PATH} absent");
+        models::absent(VOCAB_PATH);
         return;
     };
     assert_eq!(v.len(), 32000);

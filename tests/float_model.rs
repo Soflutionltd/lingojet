@@ -14,8 +14,14 @@
 
 use lingojet::weights::{Precision, Weights};
 
-const F32_MODEL: &str = "../../../data/models/enru-f32/model.enru.float32.bin";
-const INT8_MODEL: &str = "../../../data/models/enru/model.enru.intgemm.alphas.bin";
+const F32_MODEL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/models/enru-f32/model.enru.float32.bin"
+);
+const INT8_MODEL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/models/enru/model.enru.intgemm.alphas.bin"
+);
 
 /// Build a minimal float32 marian container in memory: a `[4, 2]` embedding, one
 /// non-square `[2, 3]` affine weight, and its `[1, 3]` bias.

@@ -14,14 +14,17 @@
 //! en-ru, and 6/20 → 19/20 on en-es, so it is pinned here: the failure is quiet
 //! and plausible-looking, never a crash.
 
+#[macro_use]
+mod models;
+
 use lingojet::engine::Engine;
 
-const EN_RU_MODEL: &str = "../../../data/models/enru/model.enru.intgemm.alphas.bin";
-const EN_RU_VOCAB: &str = "../../../data/models/enru/vocab.enru.spm";
+const EN_RU_MODEL: &str = model_file!("enru", "model.enru.intgemm.alphas.bin");
+const EN_RU_VOCAB: &str = model_file!("enru", "vocab.enru.spm");
 
 fn en_ru() -> Option<Engine> {
     if !std::path::Path::new(EN_RU_MODEL).exists() {
-        eprintln!("skipping decoder-seed check: en-ru model absent");
+        models::absent("the en-ru model");
         return None;
     }
     Some(Engine::load(EN_RU_MODEL, EN_RU_VOCAB, EN_RU_VOCAB).expect("engine loads"))

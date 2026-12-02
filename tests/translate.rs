@@ -6,16 +6,19 @@
 //! whole pipeline — tokenize → encode → SSRU greedy decode → detokenize — with
 //! nothing read from the trace. Skips when the model/vocab are absent.
 
+#[macro_use]
+mod models;
+
 use lingojet::engine::Engine;
 use lingojet::shortlist::Shortlist;
 
-const MODEL: &str = "../../../data/models/enfr/model.enfr.intgemm.alphas.bin";
-const VOCAB: &str = "../../../data/models/enfr/vocab.enfr.spm";
-const SHORTLIST: &str = "../../../data/models/enfr/lex.50.50.enfr.s2t.bin";
+const MODEL: &str = model_file!("enfr", "model.enfr.intgemm.alphas.bin");
+const VOCAB: &str = model_file!("enfr", "vocab.enfr.spm");
+const SHORTLIST: &str = model_file!("enfr", "lex.50.50.enfr.s2t.bin");
 
 fn engine() -> Option<Engine> {
     if !std::path::Path::new(MODEL).exists() || !std::path::Path::new(VOCAB).exists() {
-        eprintln!("skipping translate: model or vocab absent");
+        models::absent("the en-fr model or vocabulary");
         return None;
     }
     let engine = Engine::load(MODEL, VOCAB, VOCAB).expect("engine loads");
@@ -140,7 +143,7 @@ fn speculative_matches_full_vocab_greedy() {
 #[test]
 fn speculative_without_shortlist_is_plain_greedy() {
     if !std::path::Path::new(MODEL).exists() || !std::path::Path::new(VOCAB).exists() {
-        eprintln!("skipping: model or vocab absent");
+        models::absent("the en-fr model or vocabulary");
         return;
     }
     let plain = Engine::load(MODEL, VOCAB, VOCAB).expect("engine loads");
@@ -153,7 +156,7 @@ fn speculative_without_shortlist_is_plain_greedy() {
 #[test]
 fn acceptance_probe_requires_shortlist() {
     if !std::path::Path::new(MODEL).exists() || !std::path::Path::new(VOCAB).exists() {
-        eprintln!("skipping: model or vocab absent");
+        models::absent("the en-fr model or vocabulary");
         return;
     }
     let plain = Engine::load(MODEL, VOCAB, VOCAB).expect("engine loads");
@@ -301,7 +304,7 @@ fn segmented_single_sentence_matches_raw() {
 #[test]
 fn mmap_matches_owned() {
     if !std::path::Path::new(MODEL).exists() || !std::path::Path::new(VOCAB).exists() {
-        eprintln!("skipping mmap parity: model or vocab absent");
+        models::absent("the en-fr model or vocabulary");
         return;
     }
     let owned = Engine::load(MODEL, VOCAB, VOCAB).expect("owned engine loads");
@@ -327,7 +330,7 @@ fn mmap_matches_owned() {
 #[test]
 fn from_bytes_matches_load() {
     if !std::path::Path::new(MODEL).exists() || !std::path::Path::new(VOCAB).exists() {
-        eprintln!("skipping from_bytes parity: model or vocab absent");
+        models::absent("the en-fr model or vocabulary");
         return;
     }
 

@@ -12,10 +12,10 @@
 
 use lingojet::spm::SpmVocab;
 
-const VOCAB: &str = "../../../data/models/enfr/vocab.enfr.spm";
+const VOCAB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/enfr/vocab.enfr.spm");
 // Split-vocab (CJK) pair: distinct source/target SentencePiece models.
-const ENJA_SRC: &str = "../../../data/models/enja/srcvocab.enja.spm";
-const ENJA_TRG: &str = "../../../data/models/enja/trgvocab.enja.spm";
+const ENJA_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/enja/srcvocab.enja.spm");
+const ENJA_TRG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/enja/trgvocab.enja.spm");
 
 fn vocab() -> Option<SpmVocab> {
     if !std::path::Path::new(VOCAB).exists() {
@@ -34,8 +34,16 @@ fn load_if_present(path: &str) -> Option<SpmVocab> {
 }
 
 /// (matched, total) full-id-sequence agreement between `SpmVocab::encode` and
-/// the committed `spm_encode` goldens for a corpus.
-fn match_rate(vocab: &SpmVocab, corpus: &str, goldens: &str) -> (usize, usize) {
+/// the `spm_encode` goldens for a corpus, or `None` (the test is skipped) when
+/// the corpus or its goldens are absent: they come from the reference setup
+/// (`task rs:spm-goldens`) and are not part of this repository.
+fn match_rate(vocab: &SpmVocab, corpus: &str, goldens: &str) -> Option<(usize, usize)> {
+    for path in [corpus, goldens] {
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping tokenizer oracle: {path} absent");
+            return None;
+        }
+    }
     let corpus = std::fs::read_to_string(corpus).expect("corpus present");
     let goldens = std::fs::read_to_string(goldens).expect("goldens present");
     let lines: Vec<&str> = corpus.lines().collect();
@@ -52,17 +60,19 @@ fn match_rate(vocab: &SpmVocab, corpus: &str, goldens: &str) -> (usize, usize) {
             matched += 1;
         }
     }
-    (matched, lines.len())
+    Some((matched, lines.len()))
 }
 
 #[test]
 fn ascii_corpus_matches_exactly() {
     let Some(vocab) = vocab() else { return };
-    let (m, t) = match_rate(
+    let Some((m, t)) = match_rate(
         &vocab,
         "../../corpora/dev-en.txt",
         "../../corpora/dev-en.ids",
-    );
+    ) else {
+        return;
+    };
     eprintln!("dev-en tokenizer oracle: {m}/{t}");
     // Pure ASCII — normalization is identity, so this must be exact and stay so.
     assert_eq!(m, t, "ASCII tokenization must match spm_encode exactly");
@@ -71,11 +81,13 @@ fn ascii_corpus_matches_exactly() {
 #[test]
 fn nllb_corpus_matches_exactly() {
     let Some(vocab) = vocab() else { return };
-    let (m, t) = match_rate(
+    let Some((m, t)) = match_rate(
         &vocab,
         "../../corpora/nllb-en-fr.txt",
         "../../corpora/nllb-en-fr.ids",
-    );
+    ) else {
+        return;
+    };
     eprintln!("nllb-en-fr tokenizer oracle: {m}/{t}");
     // charsmap normalization + byte fallback make this bit-exact vs spm_encode.
     assert_eq!(
@@ -96,11 +108,13 @@ fn split_source_vocab_matches_exactly() {
     let Some(src) = load_if_present(ENJA_SRC) else {
         return;
     };
-    let (m, t) = match_rate(
+    let Some((m, t)) = match_rate(
         &src,
         "../../corpora/dev-en.txt",
         "../../corpora/dev-en.enja-src.ids",
-    );
+    ) else {
+        return;
+    };
     eprintln!("enja src tokenizer oracle: {m}/{t}");
     assert_eq!(
         m, t,
@@ -113,11 +127,13 @@ fn split_target_vocab_matches_exactly() {
     let Some(trg) = load_if_present(ENJA_TRG) else {
         return;
     };
-    let (m, t) = match_rate(
+    let Some((m, t)) = match_rate(
         &trg,
         "../../corpora/dev-ja.txt",
         "../../corpora/dev-ja.enja-trg.ids",
-    );
+    ) else {
+        return;
+    };
     eprintln!("enja trg tokenizer oracle: {m}/{t}");
     assert_eq!(
         m, t,

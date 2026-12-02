@@ -11,16 +11,19 @@
 //!
 //! Skips (rather than fails) when the en-fr model isn't downloaded.
 
+#[macro_use]
+mod models;
+
 use lingojet::engine::Engine;
 use lingojet::shortlist::Shortlist;
 
-const MODEL: &str = "../../../data/models/enfr/model.enfr.intgemm.alphas.bin";
-const VOCAB: &str = "../../../data/models/enfr/vocab.enfr.spm";
-const SHORTLIST: &str = "../../../data/models/enfr/lex.50.50.enfr.s2t.bin";
+const MODEL: &str = model_file!("enfr", "model.enfr.intgemm.alphas.bin");
+const VOCAB: &str = model_file!("enfr", "vocab.enfr.spm");
+const SHORTLIST: &str = model_file!("enfr", "lex.50.50.enfr.s2t.bin");
 
 fn engine() -> Option<Engine> {
     if !std::path::Path::new(MODEL).exists() {
-        eprintln!("skipping batched-decode parity: {MODEL} absent");
+        models::absent(MODEL);
         return None;
     }
     Some(Engine::load(MODEL, VOCAB, VOCAB).expect("engine loads"))
