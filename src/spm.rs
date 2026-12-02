@@ -293,37 +293,27 @@ impl SpmVocab {
             .unwrap_or("")
     }
 
-    /// Decode token ids back to text: concatenate pieces, turn `▁` into spaces,
-    /// strip the leading space, and skip control/unknown pieces.
+    /// Decode token ids back to text: concatenate pieces (a `<0xNN>` byte piece
+    /// as its byte), turn `▁` into spaces, strip the leading space, and skip
+    /// control/unknown pieces. Bytes that do not form UTF-8 become U+FFFD, as
+    /// SentencePiece does.
     pub fn decode(&self, ids: &[u32]) -> String {
-        let mut out = String::new();
-        for &id in ids {
-            let t = self
-                .types
-                .get(id as usize)
-                .copied()
-                .unwrap_or(PieceType::Normal);
-            if t == PieceType::Control || t == PieceType::Unknown {
-                continue;
-            }
-            out.push_str(self.piece(id));
-        }
-        out.replace(SPACE, " ").trim_start().to_string()
+        self.decode_with_offsets(ids).0
     }
 
     /// Like [`decode`](Self::decode), but also returns each input id's byte range
-    /// in the returned string. The string is byte-identical to `decode`. Control
-    /// and unknown pieces contribute no text, so their range is empty (a
-    /// zero-length span at the position they would have occupied) — this keeps the
-    /// returned vector aligned one-to-one with `ids`, so a caller can index it by
-    /// target-token position (e.g. to attach an alignment row to a target token).
+    /// in the returned string. Control and unknown pieces contribute no text, so
+    /// their range is empty (a zero-length span at the position they would have
+    /// occupied) — this keeps the returned vector aligned one-to-one with `ids`,
+    /// so a caller can index it by target-token position (e.g. to attach an
+    /// alignment row to a target token).
     ///
-    /// The `▁`→space rewrite and the leading-space trim are applied consistently:
-    /// a piece's range covers exactly the bytes it produced in the final string,
-    /// so the ranges tile the output in order.
+    /// The ranges tile the output in order and fall on char boundaries: a char
+    /// spelled by several byte pieces (byte fallback: `<0xC3><0x87>` for `Ç`)
+    /// belongs to the first of them, the others get an empty range after it.
     pub fn decode_with_offsets(&self, ids: &[u32]) -> (String, Vec<Range<usize>>) {
-        // Build the raw concatenation and each id's byte range within it.
-        let mut raw = String::new();
+        // The raw bytes, and each id's byte range within them.
+        let mut raw: Vec<u8> = Vec::new();
         let mut raw_ranges: Vec<Range<usize>> = Vec::with_capacity(ids.len());
         for &id in ids {
             let start = raw.len();
@@ -332,41 +322,59 @@ impl SpmVocab {
                 .get(id as usize)
                 .copied()
                 .unwrap_or(PieceType::Normal);
-            if !(t == PieceType::Control || t == PieceType::Unknown) {
-                raw.push_str(self.piece(id));
+            match t {
+                PieceType::Control | PieceType::Unknown => {}
+                PieceType::Byte => match parse_byte_piece(self.piece(id)) {
+                    Some(byte) => raw.push(byte),
+                    None => raw.extend_from_slice(self.piece(id).as_bytes()),
+                },
+                _ => raw.extend_from_slice(self.piece(id).as_bytes()),
             }
             raw_ranges.push(start..raw.len());
         }
 
-        // Rewrite `▁` (3 bytes) → " " (1 byte), building a map from each raw byte
-        // offset to its offset in the converted (pre-trim) string. `conv[b]` =
-        // converted offset of raw byte `b`; length raw.len()+1. Bytes are copied
-        // verbatim (a multi-byte UTF-8 char passes through unchanged), so building
-        // the buffer as bytes and validating once at the end preserves the text.
-        let raw_bytes = raw.as_bytes();
-        let mut converted: Vec<u8> = Vec::with_capacity(raw.len());
+        // Rewrite `▁` (3 bytes) to " " and invalid UTF-8 to U+FFFD, one unit
+        // (a `▁`, a char, or a maximal invalid sequence, as
+        // `String::from_utf8_lossy` cuts them) at a time. `conv[b]` is the
+        // output offset of raw byte offset `b`: the start of its unit for the
+        // unit's first byte, the end of it for the others, so that a token
+        // starting inside a char starts after it.
+        let mut converted = String::with_capacity(raw.len());
         let mut conv = vec![0usize; raw.len() + 1];
         let mut b = 0usize;
         while b < raw.len() {
-            conv[b] = converted.len();
-            if raw_bytes[b..].starts_with(SPACE_BYTES) {
-                converted.push(b' ');
-                // The 2 continuation bytes of `▁` map to the same offset.
-                conv[b + 1] = converted.len();
-                conv[b + 2] = converted.len();
-                b += SPACE_BYTES.len();
+            let start = converted.len();
+            let len = if raw[b..].starts_with(SPACE_BYTES) {
+                converted.push(' ');
+                SPACE_BYTES.len()
             } else {
-                converted.push(raw_bytes[b]);
-                b += 1;
+                let rest = &raw[b..raw.len().min(b + 4)];
+                match utf8_char_len(rest) {
+                    Some(len) => {
+                        converted.push_str(std::str::from_utf8(&rest[..len]).unwrap_or("\u{fffd}"));
+                        len
+                    }
+                    None => {
+                        converted.push(char::REPLACEMENT_CHARACTER);
+                        match std::str::from_utf8(rest) {
+                            Err(e) if e.valid_up_to() == 0 => e.error_len().unwrap_or(rest.len()),
+                            _ => 1,
+                        }
+                    }
+                }
+            };
+            conv[b] = start;
+            for inner in &mut conv[b + 1..b + len] {
+                *inner = converted.len();
             }
+            b += len;
         }
         conv[raw.len()] = converted.len();
-        let converted = String::from_utf8(converted).expect("piece bytes stay valid UTF-8");
 
         // `trim_start()` drops leading Unicode whitespace; shift every mapped
         // offset left by the trimmed byte count, clamped to the trimmed range so a
         // token entirely inside the trimmed prefix collapses to a zero-length span
-        // at 0. The result is byte-identical to `decode`.
+        // at 0.
         let trimmed = converted.trim_start();
         let cut = converted.len() - trimmed.len();
         let out = trimmed.to_string();
@@ -721,6 +729,44 @@ mod tests {
         assert_eq!(&text[ranges[3].clone()], " world");
         // Ranges tile the output contiguously in order.
         assert_eq!(ranges[3].end, text.len());
+    }
+
+    #[test]
+    fn byte_pieces_decode_to_their_bytes() {
+        // "Ça va" spelled with byte fallback for "Ç" (C3 87), then a lone
+        // invalid byte (FF), as the en-fr model writes "Ça".
+        let vocab = SpmVocab {
+            pieces: vec![
+                "<0xC3>".into(),
+                "<0x87>".into(),
+                "a".into(),
+                "\u{2581}va".into(),
+                "<0xFF>".into(),
+            ],
+            types: vec![
+                PieceType::Byte,
+                PieceType::Byte,
+                PieceType::Normal,
+                PieceType::Normal,
+                PieceType::Byte,
+            ],
+            scores: vec![0.0; 5],
+            by_piece: HashMap::new(),
+            eos_id: 0,
+            unk_id: 0,
+            max_piece_bytes: 8,
+            min_score: 0.0,
+            normalizer: Normalizer::from_spec(&[]),
+            byte_pieces: Box::new([None; 256]),
+        };
+        let (text, ranges) = vocab.decode_with_offsets(&[0, 1, 2, 3]);
+        assert_eq!(text, "Ça va");
+        // The char belongs to its first byte piece; the second is empty after it.
+        assert_eq!(&text[ranges[0].clone()], "Ç");
+        assert_eq!(ranges[1], 2..2);
+        assert_eq!(&text[ranges[2].clone()], "a");
+        assert_eq!(&text[ranges[3].clone()], " va");
+        assert_eq!(vocab.decode(&[3, 4]), "va\u{fffd}");
     }
 
     #[test]
