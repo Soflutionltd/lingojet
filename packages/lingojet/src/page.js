@@ -14,7 +14,8 @@
 import { createTranslator, supported } from './index.js';
 
 const STORE = 'lingojet';
-const BATCH = 24;
+/** Words per request, about: small, so that each lands on the page as soon as it is translated. */
+const BATCH_WORDS = 50;
 /** Translations kept for repeats; the oldest go beyond this many. */
 const MEMO_MAX = 5000;
 
@@ -256,32 +257,58 @@ export async function translatePage(options) {
 	const unchanged = (run, read) =>
 		run.every((node, index) => node.isConnected && node.parentNode === run[0].parentNode && !translated(node) && (read[index] === null || node.nodeValue === read[index]));
 
-	/** Translate the runs under `container`, the visible ones first. @param {Element} container */
+	/**
+	 * Translate the runs under `container`, the visible ones first: every batch
+	 * is asked for at once, in that order (the workers take them in turn), and
+	 * each is put on the page as soon as it is back.
+	 * @param {Element} container
+	 */
 	const translateRuns = async (container) => {
 		const found = runs(container, []);
 		found.sort((a, b) => Number(visible(b)) - Number(visible(a)));
-		for (let start = 0; start < found.length; start += BATCH) {
-			const batch = found.slice(start, start + BATCH).map((run) => ({
-				run,
-				read: run.map((node) => (node.nodeType === Node.TEXT_NODE ? node.nodeValue : null)),
-				fragment: run.map(serialize).join('')
-			}));
-			const missing = [...new Set(batch.map(({ fragment }) => fragment).filter((fragment) => !memo.has(fragment)))];
-			if (missing.length) {
-				const translated = await translator.translateHtml(missing);
-				missing.forEach((fragment, index) => memo.set(fragment, translated[index]));
+		/** Fragments asked for and not back yet: one request per fragment. @type {Map<string, Promise<string>>} */
+		const asked = new Map();
+		/** @param {string[]} fragments */
+		const ask = (fragments) => {
+			const translated = translator.translateHtml(fragments);
+			fragments.forEach((fragment, index) => asked.set(fragment, translated.then((list) => list[index])));
+		};
+		/** @type {{ run: Node[], read: (string | null)[], fragment: string }[][]} */
+		const batches = [];
+		/** @type {{ run: Node[], read: (string | null)[], fragment: string }[]} */
+		let batch = [];
+		let words = 0;
+		const close = () => {
+			const missing = [...new Set(batch.map(({ fragment }) => fragment).filter((fragment) => !memo.has(fragment) && !asked.has(fragment)))];
+			if (missing.length) ask(missing);
+			batches.push(batch);
+			batch = [];
+			words = 0;
+		};
+		for (const run of found) {
+			const fragment = run.map(serialize).join('');
+			batch.push({ run, read: run.map((node) => (node.nodeType === Node.TEXT_NODE ? node.nodeValue : null)), fragment });
+			words += run.reduce((count, node) => count + (node.textContent ?? '').split(/\s+/).length, 0);
+			// The first request is the first run alone: on screen as early as can be.
+			if (words >= BATCH_WORDS || batches.length === 0) close();
+		}
+		if (batch.length) close();
+		await Promise.all(
+			batches.map(async (group) => {
+				const translations = await Promise.all(group.map(({ fragment }) => memo.get(fragment) ?? asked.get(fragment)));
+				if (stopped) return;
+				group.forEach(({ fragment }, index) => memo.set(fragment, /** @type {string} */ (translations[index])));
 				for (const key of memo.keys()) {
 					if (memo.size <= MEMO_MAX) break;
 					memo.delete(key);
 				}
-			}
-			if (stopped) return;
-			for (const { run, read, fragment } of batch) {
-				if (unchanged(run, read)) apply(run, /** @type {string} */ (memo.get(fragment)));
-			}
-			// Its own changes are not news to the observer.
-			observer?.takeRecords();
-		}
+				for (const { run, read, fragment } of group) {
+					if (unchanged(run, read)) apply(run, /** @type {string} */ (memo.get(fragment)));
+				}
+				// Its own changes are not news to the observer.
+				observer?.takeRecords();
+			})
+		);
 	};
 
 	/** Translate the attributes read as text, and the page title. @param {Element} container */
