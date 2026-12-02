@@ -47,6 +47,54 @@ Long or multi-sentence text goes through `translate_long`, which splits it into 
 
 Two languages other than English are translated through English: chain two engines.
 
+## Translate a website
+
+`lingojet site` translates a built site (the `dist` or `build` folder) into other languages, on your machine or in CI: no API, no key, nothing sent anywhere. Each language gets a copy of every page in its own folder (`dist/en/`, `dist/de/`...).
+
+```bash
+cargo install --git https://github.com/Soflutionltd/lingojet --features cli --bin lingojet
+lingojet site dist --from fr --to en,de,es --site-url https://example.com
+```
+
+- **Markup kept**: each sentence is translated whole, and its links, bold, italics and nested elements go back around the words they covered, through the model's alignment (both models of a pivot, French to Russian through English). Code, media, and anything marked `translate="no"` or `class="notranslate"` keep their place untranslated; scripts, styles and `pre` are left alone. Titles, descriptions, social previews, `alt`, `title`, `placeholder` and `aria-label` are translated too.
+- **Links**: a link to a page leads to the same page in the same language; images, styles and other files are still reached. With `--site-url`, every page lists its languages for search engines (`hreflang`), the originals included. `--base /docs` for a site served under a path.
+- **Translation memory**: `.lingojet/memory.json` keeps the translation of every fragment of the site. A later run translates only what changed (a site of 50 pages republished with one new paragraph translates that paragraph), and the same menu or footer on every page is translated once. Commit the folder to keep it between CI runs.
+- **Corrections**: `.lingojet/corrections.json` holds translations written by hand, `{"en": {"<fragment>": "<translation>"}}`, the fragment copied from `memory.json`. They win over the model and are never overwritten.
+- **Speed**: a sentence that is a single stretch of text goes through one batch over every core; models are downloaded once, from Mozilla, into the user cache folder.
+
+Only what the build writes is translated: pages rendered on demand by a server, or text added by JavaScript after the page loads, need the browser package (roadmap).
+
+### GitHub Actions
+
+```yaml
+- run: npm run build
+- uses: Soflutionltd/lingojet@main
+  with:
+    dir: build
+    from: fr
+    to: en,de,es
+    site-url: https://example.com
+```
+
+The action builds the command from its own source once and caches it, and caches the models.
+
+### Vite and SvelteKit
+
+[`vite-plugin-lingojet`](packages/vite-plugin-lingojet) runs `lingojet site` at the end of `vite build`, once the site is written (after the SvelteKit adapter):
+
+```js
+import lingojet from 'vite-plugin-lingojet';
+
+export default defineConfig({
+	plugins: [
+		sveltekit({ adapter: adapter() }),
+		lingojet({ from: 'fr', to: ['en', 'de'], dir: 'build', siteUrl: 'https://example.com' })
+	]
+});
+```
+
+With SvelteKit, translate the prerendered pages (`adapter-static`, or `prerender = true`). A translated page loads the next page in full instead of through the client router, which would render the original; once the app starts on it, text Svelte sets from code (the document title, values from `load`) shows in the original language.
+
 ## From C and other languages
 
 The `capi` feature builds Lingojet as a C library, the base for C++, Swift, Kotlin, Python, Node, PHP and any language with a C FFI: `cargo build --release --features capi,threads,icu-segmenter` gives a shared library (`liblingojet.so`, `.dylib`, `lingojet.dll`) and a static one (`liblingojet.a`, `lingojet.lib`), with the header [`include/lingojet.h`](include/lingojet.h).
@@ -77,6 +125,8 @@ Strings are UTF-8. A failing call returns NULL (or -1) and `lingojet_last_error(
 | `download` | Model discovery, verified local cache, pluggable HTTP client |
 | `net` | Built-in HTTPS client for `download` |
 | `capi` | The C interface, shared and static libraries |
+| `html` | HTML translation that keeps the markup |
+| `cli` | The `lingojet` command (`lingojet site`), with `html`, `net`, `threads` and `icu-segmenter` |
 | `portable` | Scalar kernel only, no C++ toolchain |
 
 ## CPU kernels
@@ -128,11 +178,11 @@ What a direction weighs, from Mozilla's registry (December 2026):
 
 ```bash
 python3 scripts/fetch_test_models.py
-LINGOJET_REQUIRE_MODELS=1 cargo test --release --features threads,icu-segmenter
+LINGOJET_REQUIRE_MODELS=1 cargo test --release --features threads,icu-segmenter,cli
 python3 scripts/c_smoke.py
 ```
 
-The first command downloads the English to French and English to Russian models the end-to-end tests translate with (into `models/`, ignored by git). With `LINGOJET_REQUIRE_MODELS`, a missing model fails the tests instead of skipping them; with `LINGOJET_REQUIRE_SIMD`, a SIMD kernel that does not build fails the build. CI runs all of it on Linux, macOS and Windows, each on x86-64 and ARM, once per kernel the CPU runs.
+The first command downloads the English to French, English to Russian and French to English models the end-to-end tests translate with (into `models/`, ignored by git). With `LINGOJET_REQUIRE_MODELS`, a missing model fails the tests instead of skipping them; with `LINGOJET_REQUIRE_SIMD`, a SIMD kernel that does not build fails the build. CI runs all of it on Linux, macOS and Windows, each on x86-64 and ARM, once per kernel the CPU runs, and translates a site with the GitHub action and the Vite plugin.
 
 ## Roadmap: help wanted
 
@@ -144,7 +194,7 @@ Lingojet aims to be the translation engine you can drop anywhere. Contributions 
 - **Windows and Linux** desktop packaging.
 - **GPU and neural engines**: Metal, Apple Neural Engine, Vulkan.
 - **x86 kernels** computing several rows per weight load, as the ARM ones do, measured on real AVX2 and VNNI CPUs.
-- **HTML-aware translation** that keeps markup intact.
+- **Site translation**: more site generators (Astro, Next.js static export, Hugo), Paraglide message files.
 - **Smaller, faster models**: distillation and quantization recipes.
 - **Benchmarks** on more hardware and language pairs.
 
