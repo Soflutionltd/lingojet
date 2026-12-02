@@ -143,6 +143,17 @@ jobs:
           grep -q '"from": "en"' site/.lingojet/memory.json
           grep -q 'lingojet-switch.js' site/dist/fr/index.html
           test -f site/dist/lingojet-switch.js
+      - name: lingojet translate and models
+        shell: bash
+        run: |
+          set -x
+          cargo build --release --features cli --bin lingojet
+          lingojet=target/release/lingojet
+          "$lingojet" translate --from en --to fr "Thank you for your message." | grep -q Merci
+          printf 'Good morning.\n\nThank you.\n' | "$lingojet" translate --from en --to fr > lines.txt
+          test "$(sed -n 2p lines.txt)" = ""
+          echo '<p>Read <a href="/a">our story</a>.</p>' | "$lingojet" translate --from en --to fr --html | grep -q '^<p>.*<a href="/a">'
+          "$lingojet" models list | grep -q '^en-fr'
 
   vite-plugin:
     runs-on: ubuntu-latest
@@ -199,6 +210,174 @@ jobs:
         run: |
           cargo run --release --example translate_lines -- models/enfr < packages/lingojet/test/texts.txt > native.txt
           node packages/lingojet/test/parity.mjs models/enfr packages/lingojet/test/texts.txt native.txt
+
+  swift:
+    runs-on: macos-latest
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: The interface the bindings share
+        run: cargo test -p lingojet-ffi
+      - name: Build the XCFramework
+        run: bindings/apple/build.sh
+      - name: The generated Swift is the one committed
+        run: git diff --exit-code bindings/apple/Sources
+      - name: Swift tests on macOS
+        run: swift test
+      - name: Swift tests on the iOS simulator
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for r, ds in json.load(sys.stdin)["devices"].items() if "iOS" in r for d in ds if d["name"].startswith("iPhone")))')
+          xcodebuild test -scheme Lingojet -destination "platform=iOS Simulator,id=$device"
+
+  kotlin:
+    runs-on: ubuntu-latest
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: The Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "platforms;android-36" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: Build the AAR
+        run: bindings/android/build.sh
+      - name: The generated Kotlin is the one committed
+        run: git diff --exit-code bindings/android/lingojet/src/main/kotlin
+      - name: Kotlin tests
+        working-directory: bindings/android
+        run: ./gradlew :lingojet:testDebugUnitTest
+
+  python:
+    name: python (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: Build the wheel and run the tests
+        working-directory: bindings/python
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet "maturin>=1.16,<2" pytest
+          .venv/bin/maturin develop --release
+          .venv/bin/python -m pytest -q tests
+
+  node:
+    name: node (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: Build and test
+        working-directory: bindings/node
+        run: |
+          npm ci
+          npm run build
+          npm test
+      - name: The generated loader and types are the ones committed
+        run: git diff --exit-code bindings/node/index.js bindings/node/index.d.ts
+
+  arm32:
+    runs-on: ubuntu-latest
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+      LINGOJET_REQUIRE_SIMD: "1"
+      CARGO_TARGET_THUMBV7NEON_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_THUMBV7NEON_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+      CC_thumbv7neon_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+      CXX_thumbv7neon_unknown_linux_gnueabihf: arm-linux-gnueabihf-g++
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7neon-unknown-linux-gnueabihf
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: A 32-bit ARM toolchain and qemu
+        run: sudo apt-get update -q && sudo apt-get install -yq g++-arm-linux-gnueabihf qemu-user > /dev/null
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: The NEON kernel matches the scalar one
+        run: cargo test --release --target thumbv7neon-unknown-linux-gnueabihf --features fast,threads --lib --test gemm_parity
+      - name: Translations identical to the native ones
+        run: |
+          cargo run --release --example translate_lines -- models/enfr < packages/lingojet/test/texts.txt > native.txt
+          cargo run --release --target thumbv7neon-unknown-linux-gnueabihf --example translate_lines -- models/enfr < packages/lingojet/test/texts.txt > arm32.txt
+          diff native.txt arm32.txt
 
   checks:
     runs-on: ubuntu-latest

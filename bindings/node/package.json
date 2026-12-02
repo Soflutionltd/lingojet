@@ -1,0 +1,36 @@
+{
+  "name": "lingojet-native",
+  "version": "0.1.0",
+  "description": "Instant on-device translation for Node.js: fast, private, lightweight, in Rust.",
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Soflutionltd/lingojet.git",
+    "directory": "bindings/node"
+  },
+  "keywords": ["translation", "machine-translation", "offline", "napi-rs"],
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "*.node"],
+  "engines": {
+    "node": ">=18"
+  },
+  "napi": {
+    "binaryName": "lingojet",
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.11.1"
+  }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "lingojet-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "Swift and Kotlin bindings for Lingojet, generated with UniFFI."
+license = "MPL-2.0"
+repository = "https://github.com/Soflutionltd/lingojet"
+publish = false
+
+[lib]
+name = "lingojet_ffi"
+# staticlib for the iOS and macOS XCFramework, cdylib for Android (and for
+# uniffi-bindgen to read the interface from), lib for the Rust tests.
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+lingojet = { path = "../..", features = ["fast", "threads", "icu-segmenter", "html", "net"] }
+uniffi = "0.33"
+
+[features]
+# The uniffi-bindgen command that writes the Swift and Kotlin sources.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]

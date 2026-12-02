@@ -59,6 +59,9 @@
 //   DOTPROD   aarch64 with dotprod (Apple M1, A13, A14, most Android since
 //             2019): the sdot kernel below, on the NEON layout. Exact.
 //   NEON      any aarch64: gemmology's NEON kernel (widening multiplies). Exact.
+//   NEON32    32-bit ARM with NEON (every armeabi-v7a Android device): the
+//             widening kernel below, one row at a time (16 NEON registers
+//             instead of 32). Exact.
 //   AVX512VNNI, AVXVNNI  x86_64 with VNNI: gemmology's vpdpbusd kernels. Exact.
 //   AVX2, SSSE3          x86_64: the widening kernel below. Exact.
 #if defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
@@ -86,6 +89,8 @@ struct get_bool_simd_register<T, LINGOJET_ARCH>
 using Arch = xsimd::i8mm<xsimd::neon64>;
 #elif defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
 using Arch = xsimd::LINGOJET_ARCH;
+#elif defined(LINGOJET_GEMM_NEON32)
+using Arch = xsimd::neon;
 #elif defined(LINGOJET_GEMM_AVX512VNNI)
 using Arch = xsimd::avx512vnni<xsimd::avx512bw>;
 #elif defined(LINGOJET_GEMM_AVXVNNI)
@@ -107,7 +112,7 @@ using Arch = xsimd::ssse3;
 // layout: it computes several rows of A per loaded weight register, which
 // gemmology's one-row loop does not.
 #if defined(LINGOJET_GEMM_I8MM) || defined(LINGOJET_GEMM_DOTPROD) || \
-    defined(LINGOJET_GEMM_NEON)
+    defined(LINGOJET_GEMM_NEON) || defined(LINGOJET_GEMM_NEON32)
 #define LINGOJET_ARM_KERNEL
 #include <arm_neon.h>
 #endif
@@ -119,7 +124,8 @@ using Arch = xsimd::ssse3;
 #endif
 // The signed kernels (sdot, NEON's signed widening multiply) need the weight
 // column sums: see arm_rows.
-#if defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
+#if defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON) || \
+    defined(LINGOJET_GEMM_NEON32)
 #define LINGOJET_COLUMN_SUMS
 #endif
 
@@ -158,15 +164,21 @@ constexpr size_t kRegElems = xsimd::batch<int8_t, Arch>::size;
 inline size_t round_up(size_t x, size_t m) { return (x + m - 1) / m * m; }
 
 // Aligned allocation sized for SIMD stores, freed with aligned_free. The size
-// is rounded up to the alignment (std::aligned_alloc requires it); a zero
-// request still gets a block. Microsoft's C library has no aligned_alloc.
+// is rounded up to the alignment; a zero request still gets a block.
+// posix_memalign rather than std::aligned_alloc: Android only has the latter
+// from API 28, and Microsoft's C library has neither. Out of memory aborts,
+// as Rust's own allocator does, rather than handing a null block to the
+// memset and memcpy that follow.
 inline void *aligned(size_t bytes) {
   size_t n = round_up(bytes ? bytes : 1, 64);
 #if defined(_WIN32)
-  return _aligned_malloc(n, 64);
+  void *block = _aligned_malloc(n, 64);
 #else
-  return std::aligned_alloc(64, n);
+  void *block = nullptr;
+  if (posix_memalign(&block, 64, n) != 0) block = nullptr;
 #endif
+  if (!block) std::abort();
+  return block;
 }
 
 inline void aligned_free(void *block) {
@@ -214,6 +226,13 @@ constexpr size_t kParallelMinWork = size_t{1} << 22;  // ~4.2M MACs
 #if defined(LINGOJET_ARM_KERNEL)
 // The 8 int32 column totals of `sums` (four lanes each, summed whole), reduced
 // the way gemmology's NEON Pack0123 does.
+#if !defined(__aarch64__)
+// 32-bit ARM has no vpaddq_s32: the same pairwise sums, a half at a time.
+inline int32x4_t vpaddq_s32(int32x4_t a, int32x4_t b) {
+  return vcombine_s32(vpadd_s32(vget_low_s32(a), vget_high_s32(a)),
+                      vpadd_s32(vget_low_s32(b), vget_high_s32(b)));
+}
+#endif
 inline void reduce8(const int32x4_t *s, int32x4_t &lo, int32x4_t &hi) {
   lo = vpaddq_s32(vpaddq_s32(s[0], s[1]), vpaddq_s32(s[2], s[3]));
   hi = vpaddq_s32(vpaddq_s32(s[4], s[5]), vpaddq_s32(s[6], s[7]));
@@ -263,7 +282,7 @@ inline int32x4_t accumulate(int32x4_t s, AVec x, int8x16_t w) {
 #else
 inline int32x4_t accumulate(int32x4_t s, AVec x, int8x16_t w) {
   s = vpadalq_s16(s, vmull_s8(vget_low_s8(x), vget_low_s8(w)));
-  return vpadalq_s16(s, vmull_high_s8(x, w));
+  return vpadalq_s16(s, vmull_s8(vget_high_s8(x), vget_high_s8(w)));
 }
 #endif
 #endif
@@ -297,7 +316,8 @@ inline void arm_block(const uint8_t *A, size_t r, const PreparedB *h, size_t g,
 
 // Every row of A against the group of 8 output columns starting at g, three
 // rows at a time (3 x 8 accumulators, 3 slices of A and a weight register fit
-// the 32 NEON registers), then the remainder.
+// the 32 NEON registers of aarch64), then the remainder. 32-bit ARM has 16:
+// one row at a time (8 accumulators, a slice of A, a weight register).
 void arm_rows(const uint8_t *A, const PreparedB *h, size_t m, size_t g,
               float unquant, const float *bias, float *out) {
 #if defined(LINGOJET_COLUMN_SUMS)
@@ -305,10 +325,14 @@ void arm_rows(const uint8_t *A, const PreparedB *h, size_t m, size_t g,
 #else
   const int32_t *corr = nullptr;
 #endif
+#if defined(__aarch64__)
   size_t r = 0;
   for (; r + 3 <= m; r += 3) arm_block<3>(A, r, h, g, corr, unquant, bias, out);
   if (m - r == 2) arm_block<2>(A, r, h, g, corr, unquant, bias, out);
   if (m - r == 1) arm_block<1>(A, r, h, g, corr, unquant, bias, out);
+#else
+  for (size_t r = 0; r < m; ++r) arm_block<1>(A, r, h, g, corr, unquant, bias, out);
+#endif
 }
 #endif
 

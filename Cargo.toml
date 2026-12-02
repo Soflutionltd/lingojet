@@ -9,6 +9,11 @@ readme = "README.md"
 keywords = ["translation", "machine-translation", "nlp", "inference", "offline"]
 categories = ["text-processing", "science"]
 
+[workspace]
+# The Swift and Kotlin bindings (UniFFI) live in their own crate, so the engine
+# keeps no UniFFI dependency.
+members = [".", "bindings/lingojet-ffi", "bindings/python", "bindings/node"]
+
 [lib]
 name = "lingojet"
 path = "src/lib.rs"
@@ -172,7 +177,7 @@ wasm-bindgen-test = "0.3"
 
 [[bin]]
 name = "lingojet"
-path = "src/bin/lingojet.rs"
+path = "src/bin/lingojet/main.rs"
 required-features = ["cli"]
 
 [[example]]

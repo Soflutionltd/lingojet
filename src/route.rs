@@ -139,6 +139,7 @@ mod tests {
             architecture: None,
             decompressed_hash: None,
             location: String::new(),
+            root: crate::remote::CDN_ROOT.into(),
         }
     }
 

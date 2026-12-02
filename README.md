@@ -47,6 +47,20 @@ Long or multi-sentence text goes through `translate_long`, which splits it into 
 
 Two languages other than English are translated through English: chain two engines.
 
+## On the command line
+
+`cargo install --git https://github.com/Soflutionltd/lingojet --features cli --bin lingojet` installs the `lingojet` command. Models are downloaded once into the user cache folder, then it works offline.
+
+```sh
+lingojet translate --from en --to fr "Thanks for your message."
+cat notes.txt | lingojet translate --from en --to de          # line by line, empty lines kept
+lingojet translate --from en --to fr --html < page.html       # tags and links kept
+lingojet models add en ja                                     # download ahead of time
+lingojet models list
+```
+
+It suits scripts and plugins that run a program, such as a Lightroom plugin through `LrTasks.execute`. `lingojet site` translates a whole website (below).
+
 ## Translate a website
 
 `lingojet site` translates a built site (the `dist` or `build` folder) into other languages, on your machine or in CI: no API, no key, nothing sent anywhere. Each language gets a copy of every page in its own folder (`dist/en/`, `dist/de/`...).
@@ -60,7 +74,7 @@ lingojet site dist --from fr --to en,de,es --site-url https://example.com
 - **Links**: a link to a page leads to the same page in the same language; images, styles and other files are still reached. With `--site-url`, every page lists its languages for search engines (`hreflang`), the originals included. `--base /docs` for a site served under a path.
 - **Translation memory**: `.lingojet/memory.json` keeps the translation of every fragment of the site. A later run translates only what changed (a site of 50 pages republished with one new paragraph translates that paragraph), and the same menu or footer on every page is translated once. Commit the folder to keep it between CI runs.
 - **Corrections**: `.lingojet/corrections.json` holds translations written by hand, `{"en": {"<fragment>": "<translation>"}}`, the fragment copied from `memory.json`. They win over the model and are never overwritten.
-- **Speed**: a sentence that is a single stretch of text goes through one batch over every core; models are downloaded once, from Mozilla, into the user cache folder.
+- **Speed**: a sentence that is a single stretch of text goes through one batch over every core; models are downloaded once, from Lingojet's mirror, into the user cache folder.
 
 Where the translation reorders words, an element follows its words and can come out in two parts; none is dropped. One inside a word the model reads whole (`H<sub>2</sub>O`) is lost. Links side by side, and menus of links, are translated link by link; a line break ends a sentence.
 
@@ -146,6 +160,52 @@ With SvelteKit, translate the prerendered pages (`adapter-static`, or `prerender
 
 The models come from Lingojet's mirror of Mozilla's, [`lingojet-models`](https://github.com/Soflutionltd/lingojet-models), served at `https://lingojet-models.soflution.com` and cached by the browser: Mozilla's own file server refuses Chrome. `cargo build --target wasm32-unknown-unknown --features wasm` with `-C target-feature=+simd128` (and `+relaxed-simd` for the faster build) builds the engine, `packages/lingojet/build.sh` the package.
 
+## iOS, macOS and Android
+
+Swift and Kotlin bindings, generated with [UniFFI](https://github.com/mozilla/uniffi-rs) from [`bindings/lingojet-ffi`](bindings/lingojet-ffi), run the engine in the app, with its SIMD kernels (i8mm and dotprod on recent iPhones and 64-bit Android phones, NEON on 32-bit ones). A `Translator` downloads its models once into a folder the app picks, then translates with no network; a pair without English goes through English. Every call blocks while it works: call it off the main thread.
+
+```swift
+import Lingojet
+
+let models = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("lingojet").path
+let translator = try await Task.detached {
+    try Translator.download(from: "en", to: "fr", cacheDir: models, threads: 0)
+}.value
+let french = translator.translate(text: "Thanks for your message. See you Thursday.")
+```
+
+```kotlin
+import com.soflution.lingojet.Translator
+
+val translator = withContext(Dispatchers.Default) {
+    Translator.download("en", "fr", File(context.filesDir, "lingojet").path, 0u)
+}
+val french = translator.translate("Thanks for your message. See you Thursday.")
+```
+
+`translateTexts` translates several texts together (faster than one by one), `translateHtml` a page or fragment with its tags in place, `Translator.fromFiles` loads models the app ships, `cachedModels` and `removeModel` manage the downloaded ones. [`bindings/apple/build.sh`](bindings/apple/build.sh) builds `LingojetFFI.xcframework` (iOS, the simulator, macOS) for the Swift Package at the root of this repository; [`bindings/android/build.sh`](bindings/android/build.sh) builds the AAR (arm64-v8a, armeabi-v7a, x86_64; minSdk 24). Neither is published yet: build them from this repository.
+
+## Python and Node.js
+
+[`bindings/python`](bindings/python) is the `lingojet` Python package (PyO3, one wheel per platform for Python 3.10 and later), [`bindings/node`](bindings/node) the `lingojet-native` Node package (napi-rs). Neither is published yet: `maturin build --release` and `npm run build` build them.
+
+```python
+from lingojet import Translator
+
+translator = Translator.download("en", "fr")
+print(translator.translate("Thanks for your message."))
+```
+
+```js
+import { Translator } from 'lingojet-native'
+
+const translator = await Translator.download('en', 'fr')
+console.log(await translator.translate('Thanks for your message.'))
+```
+
+Python releases the GIL while it translates, so several threads translate at once; Node translates on libuv's thread pool and returns promises, so the event loop never waits.
+
 ## From C and other languages
 
 The `capi` feature builds Lingojet as a C library, the base for C++, Swift, Kotlin, Python, Node, PHP and any language with a C FFI: `cargo build --release --features capi,threads,icu-segmenter` gives a shared library (`liblingojet.so`, `.dylib`, `lingojet.dll`) and a static one (`liblingojet.a`, `lingojet.lib`), with the header [`include/lingojet.h`](include/lingojet.h).
@@ -190,12 +250,13 @@ One build carries a kernel per instruction set (2 to 3 KB of code each) and uses
 | ARM with i8mm: Apple M2 and later, A15 and later, recent Android | `i8mm+neon64` (usdot) | exact |
 | ARM with dotprod: Apple M1, A13, A14, most Android since 2019 | `dotprod+neon64` (sdot) | exact |
 | Any 64-bit ARM | `arm64+neon` | exact |
+| 32-bit ARM with NEON: every armeabi-v7a Android device | `arm32+neon` | exact |
 | x86-64 with AVX-512 VNNI | `avx512vnni+avx512bw` | exact |
 | x86-64 with AVX-VNNI | `avxvnni` | exact |
 | x86-64 with AVX2 | `avx2` | exact |
 | Any x86-64 since 2006 (SSSE3) | `ssse3` | exact |
 
-"Exact" means the same integer sums as the scalar kernel, so the same translation on every CPU: `tests/gemm_parity.rs` checks every kernel the CPU runs against it, on adversarial inputs too. The ARM, AVX2 and SSSE3 kernels are Lingojet's own, on gemmology's weight layout: the ARM ones compute three rows per loaded weight register, the x86 ones two, and the x86 ones widen bytes to 16 bits before multiplying, where gemmology's (and Firefox's) sum two products in a 16-bit lane that saturates on extreme values.
+"Exact" means the same integer sums as the scalar kernel, so the same translation on every CPU: `tests/gemm_parity.rs` checks every kernel the CPU runs against it, on adversarial inputs too. The ARM, AVX2 and SSSE3 kernels are Lingojet's own, on gemmology's weight layout: the 64-bit ARM ones compute three rows per loaded weight register (the 32-bit one, with half the registers, one), the x86 ones two, and the x86 ones widen bytes to 16 bits before multiplying, where gemmology's (and Firefox's) sum two products in a 16-bit lane that saturates on extreme values.
 
 Measured on an Apple M2 Pro, which runs all the ARM kernels (English to French, 140 sentences, 1,692 words, `examples/kernel_bench.rs`, December 2026). Every kernel produced the same translation, byte for byte.
 
@@ -208,7 +269,7 @@ Measured on an Apple M2 Pro, which runs all the ARM kernels (English to French, 
 
 ## Models
 
-Lingojet runs Marian int8 models in the format Firefox Translations ships. Models are not part of this repository. Host the files you depend on yourself rather than relying on Firefox's own servers, which are provisioned for Firefox.
+Lingojet runs Marian int8 models in the format Firefox Translations ships, released by Mozilla under the MPL 2.0 (like this engine). Models are not part of this repository: the command line, the bindings and the browser package download them, once, from Lingojet's mirror of Mozilla's collection, [`lingojet-models`](https://github.com/Soflutionltd/lingojet-models), served from Cloudflare R2 at `https://lingojet-models.soflution.com` (`records.json`, then each file at its relative location) and refreshed every week. Each file is checked against its SHA-256 before use. When the mirror does not answer, native downloads fall back to Mozilla's servers, which hold the same files. `LINGOJET_RECORDS_URL` points them at another copy: its files are read next to its records file.
 
 What a direction weighs, from Mozilla's registry (December 2026):
 
@@ -242,7 +303,7 @@ Lingojet aims to be the translation engine you can drop anywhere. Contributions 
 
 - **Browsers and the web**: faster WebAssembly kernels (relaxed SIMD's int8 dot product), several cores.
 - **WordPress**: a plugin that translates pages on the visitor's device.
-- **Mobile**: Swift and Kotlin bindings for iOS and Android.
+- **Mobile**: dotprod and i8mm for 32-bit Android on 64-bit chips, an Android demo app.
 - **Windows and Linux** desktop packaging.
 - **GPU and neural engines**: Metal, Apple Neural Engine, Vulkan.
 - **x86 kernels** computing several rows per weight load, as the ARM ones do, measured on real AVX2 and VNNI CPUs.

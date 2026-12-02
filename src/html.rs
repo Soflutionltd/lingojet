@@ -310,7 +310,7 @@ fn text_units<'a>(doc: &'a Document) -> Vec<(NodeRef<'a>, TextSlot, String)> {
             }
         }
     }
-    let Some(body) = doc.select("body").nodes().first().copied() else {
+    let Some(body) = root(doc) else {
         return out;
     };
     let mut stack = vec![body];
@@ -344,6 +344,13 @@ pub struct Page {
     doc: Document,
 }
 
+/// Where the text of a document is: its `<body>`, or for a fragment (which
+/// has none) its root.
+fn root(doc: &Document) -> Option<NodeRef<'_>> {
+    let body = doc.select("body").nodes().first().copied();
+    body.or_else(|| doc.select("html").nodes().first().copied())
+}
+
 impl Page {
     /// Parse a whole page (a fragment gets the `html`, `head` and `body` a
     /// browser would give it).
@@ -355,8 +362,8 @@ impl Page {
 
     fn runs(&self) -> Vec<Vec<NodeRef<'_>>> {
         let mut out = Vec::new();
-        for body in self.doc.select("body").nodes() {
-            runs(body, &mut out);
+        if let Some(body) = root(&self.doc) {
+            runs(&body, &mut out);
         }
         out
     }
@@ -546,14 +553,112 @@ impl Page {
 /// Translate one page whole, with no memory: the units, then the page.
 pub fn translate_page(translation: &Translation, html: &str, lang: &str) -> Result<String, String> {
     let page = Page::parse(html);
+    translate_parsed(translation, &page, lang)?;
+    Ok(page.html())
+}
+
+/// Translate a parsed page or fragment in place, with no memory.
+fn translate_parsed(translation: &Translation, page: &Page, lang: &str) -> Result<(), String> {
     let mut units = page.units();
     units.sort();
     units.dedup();
     let sources: Vec<&str> = units.iter().map(String::as_str).collect();
     let translated = translate_fragments(translation, &sources);
     let translations: HashMap<String, String> = units.into_iter().zip(translated).collect();
-    page.translate(&translations, lang)?;
-    Ok(page.html())
+    page.translate(&translations, lang)
+}
+
+/// The tags of `html`, lower case, in order: what a parser would open, never
+/// a `<` in text, in a comment, in an attribute value or in the text of a
+/// script or style. Stops after `limit` tags.
+fn tags(html: &str, limit: usize) -> Vec<String> {
+    let bytes = html.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() && found.len() < limit {
+        if bytes[at] != b'<' {
+            at += 1;
+            continue;
+        }
+        if html[at..].starts_with("<!--") {
+            at = html[at..]
+                .find("-->")
+                .map_or(bytes.len(), |end| at + end + 3);
+            continue;
+        }
+        let name_start = at + 1 + usize::from(bytes.get(at + 1) == Some(&b'!'));
+        let name_end = bytes[name_start..]
+            .iter()
+            .position(|byte| !byte.is_ascii_alphanumeric())
+            .map_or(bytes.len(), |length| name_start + length);
+        if name_end == name_start {
+            at += 1;
+            continue;
+        }
+        let name = html[name_start..name_end].to_ascii_lowercase();
+        // The rest of the tag, quoted attribute values included.
+        let mut quote = None;
+        at = name_end;
+        while at < bytes.len() {
+            match (quote, bytes[at]) {
+                (None, b'"' | b'\'') => quote = Some(bytes[at]),
+                (Some(open), byte) if byte == open => quote = None,
+                (None, b'>') => break,
+                _ => {}
+            }
+            at += 1;
+        }
+        at += 1;
+        // The text of a script or style is not markup.
+        if matches!(name.as_str(), "script" | "style" | "textarea" | "title") {
+            let close = format!("</{name}");
+            at = html[at.min(bytes.len())..]
+                .to_ascii_lowercase()
+                .find(&close)
+                .map_or(bytes.len(), |end| at + end);
+        }
+        found.push(if html[..name_start].ends_with('!') {
+            format!("!{name}")
+        } else {
+            name
+        });
+    }
+    found
+}
+
+/// Translate HTML as it comes: a whole page (a doctype, or an `<html>`,
+/// `<head>` or `<body>` tag) comes back a whole page, its `lang` set; a
+/// fragment (`<p>Hi</p>`, a table row, text) comes back that fragment, with
+/// everything it holds (styles, scripts, comments) and not wrapped in a page.
+pub fn translate_html(translation: &Translation, html: &str, lang: &str) -> Result<String, String> {
+    let all = tags(html, usize::MAX);
+    if all
+        .iter()
+        .any(|tag| matches!(tag.as_str(), "!doctype" | "html" | "head" | "body"))
+    {
+        return translate_page(translation, html, lang);
+    }
+    // A table part alone is dropped by an HTML parser: parsed inside a table,
+    // then taken back out.
+    let first = all
+        .iter()
+        .find(|tag| !tag.starts_with('!'))
+        .map(String::as_str);
+    let (open, close, holder) = match first {
+        Some("td" | "th") => ("<table><tbody><tr>", "</tr></tbody></table>", Some("tr")),
+        Some("tr") => ("<table><tbody>", "</tbody></table>", Some("tbody")),
+        Some("tbody" | "thead" | "tfoot" | "caption" | "colgroup") => {
+            ("<table>", "</table>", Some("table"))
+        }
+        Some("col") => ("<table><colgroup>", "</colgroup></table>", Some("colgroup")),
+        _ => ("", "", None),
+    };
+    let page = Page {
+        doc: Document::fragment(format!("{open}{html}{close}")),
+    };
+    translate_parsed(translation, &page, lang)?;
+    let holder = page.doc.select(holder.unwrap_or("html")).first();
+    Ok(holder.inner_html().to_string())
 }
 
 /// An inline element of a fragment.

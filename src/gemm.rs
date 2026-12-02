@@ -111,6 +111,9 @@ mod imp {
     kernel!(neon, "neon", || std::arch::is_aarch64_feature_detected!(
         "neon"
     ));
+    // build.rs builds it only for targets that guarantee NEON (armeabi-v7a).
+    #[cfg(lingojet_kernel_neon32)]
+    kernel!(neon32, "neon32", || true);
     #[cfg(lingojet_kernel_avx512vnni)]
     kernel!(avx512vnni, "avx512vnni", || {
         is_x86_feature_detected!("avx512f")
@@ -135,6 +138,8 @@ mod imp {
         dotprod::KERNEL,
         #[cfg(lingojet_kernel_neon)]
         neon::KERNEL,
+        #[cfg(lingojet_kernel_neon32)]
+        neon32::KERNEL,
         #[cfg(lingojet_kernel_avx512vnni)]
         avx512vnni::KERNEL,
         #[cfg(lingojet_kernel_avxvnni)]
@@ -341,9 +346,17 @@ mod imp {
     // `gemmology_shim.cpp`), so it holds no shared mutable state. Concurrent calls
     // on the same `&PreparedB` from multiple threads therefore only perform
     // disjoint reads, which is sound. This lets an `Engine` be shared across worker
-    // threads (feature `threads`) without duplicating the packed weights. Not
-    // `Send`: ownership/drop should stay on the thread that created it.
+    // threads (feature `threads`) without duplicating the packed weights.
     unsafe impl Sync for PreparedB {}
+
+    // SAFETY: `handle` is an owned heap block (`posix_memalign`, or
+    // `_aligned_malloc` on Windows) that no thread-local state refers to, and
+    // `free_b` releases it with the matching `free`, which any thread may call;
+    // the shim's byte counter is atomic. Moving a `PreparedB` to another thread,
+    // and dropping it there, is therefore sound: an `Engine` can be created on
+    // one thread and used or dropped on another (the Swift and Kotlin bindings
+    // need it).
+    unsafe impl Send for PreparedB {}
 }
 
 /// Pure-Rust wasm SIMD int8 kernel (`core::arch::wasm32`). A third `PreparedB`
