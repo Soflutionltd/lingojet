@@ -66,6 +66,26 @@ Where the translation reorders words, an element follows its words and can come 
 
 Only what the build writes is translated: pages rendered on demand by a server, or text added by JavaScript after the page loads, need the browser package (roadmap).
 
+### A live site, whatever made it
+
+WordPress, another CMS, a site built with AI: give its address instead of a folder.
+
+```bash
+lingojet site https://example.com --from fr --to en,de --out translated
+```
+
+Lingojet reads the site's pages (from its home page, its `sitemap.xml` and its links; same site, HTML only, never what `robots.txt` keeps robots out of, at most `--max-pages`) and writes `translated/en/`, `translated/de/`: each a copy ready to be served at its own address, `https://en.example.com` by default (`--target 'https://{lang}.example.com'`, or `'https://example.com/{lang}'`). Links to the pages read lead to the copy; images, styles and files stay on the site. The memory makes later runs short: a page that has not changed is not translated again.
+
+Serve each copy for free on a static host: on Cloudflare Pages, requests to static files are free and unlimited, and a copy is a project with its own domain (`en.example.com`).
+
+### Language switch and the visitor's language
+
+Every translated page gets `lingojet-switch.js`, and the command gives the line to add to the pages of the original site:
+
+- **The visitor's language at once**: a visitor arriving with no choice made, whose browser asks for one of the site's languages, goes straight to the same page in it. Robots never do, so that search engines see every page in its language (Google advises against redirecting on a guessed language).
+- **A switch on every page**: the languages, always shown, as their names in their own language (`--switch-style names`, the default), as flags (`flags`), or both (`both`); `--switch-flags en:us,pt:br` picks a flag's country. A click leads to the same page in that language, and the choice is remembered across the site and its copies.
+- `--no-switch` leaves both out.
+
 ### GitHub Actions
 
 ```yaml
@@ -78,7 +98,26 @@ Only what the build writes is translated: pages rendered on demand by a server, 
     site-url: https://example.com
 ```
 
-The action builds the command from its own source once and caches it, and caches the models.
+The action builds the command from its own source once and caches it, and caches the models and the translation memory. For a live site, `dir` is its address; run it on a schedule and deploy the copies:
+
+```yaml
+on:
+  schedule: [{ cron: "0 3 * * *" }]
+jobs:
+  translate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Soflutionltd/lingojet@main
+        with:
+          dir: https://example.com
+          from: fr
+          to: en
+          out: translated
+      - uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          command: pages deploy translated/en --project-name=example-en
+```
 
 ### Vite and SvelteKit
 
