@@ -149,14 +149,16 @@ mod imp {
 
     /// The kernel every [`PreparedB::new`] uses: the fastest one this CPU runs,
     /// or the one named by `LINGOJET_KERNEL` (a name from
-    /// [`available_kernels`], or `scalar`, to compare kernels on one machine).
-    /// `None` when the CPU runs none of them: the scalar kernel stands in.
+    /// [`available_kernels`] such as `dotprod+neon64`, or `scalar`, to compare
+    /// kernels on one machine; empty means unset). `None` when the CPU runs none
+    /// of them: the scalar kernel stands in.
     ///
     /// # Panics
     /// If `LINGOJET_KERNEL` names a kernel this build or this CPU lacks.
     fn selected() -> Option<&'static Kernel> {
         static SELECTED: OnceLock<Option<&'static Kernel>> = OnceLock::new();
         *SELECTED.get_or_init(|| match std::env::var("LINGOJET_KERNEL") {
+            Ok(wanted) if wanted.is_empty() => runnable().next(),
             Ok(wanted) if wanted == "scalar" => None,
             Ok(wanted) => Some(by_name(&wanted).unwrap_or_else(|| {
                 panic!(

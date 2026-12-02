@@ -58,7 +58,7 @@ Two languages other than English are translated through English: chain two engin
 
 ## CPU kernels
 
-One build carries a kernel per instruction set (2 to 3 KB of code each) and uses the fastest one the CPU runs, chosen once at startup. `gemm::backend()` names it; `LINGOJET_KERNEL` forces another one (`scalar` included), to compare them.
+One build carries a kernel per instruction set (2 to 3 KB of code each) and uses the fastest one the CPU runs, chosen once at startup. `gemm::backend()` names it; `LINGOJET_KERNEL` forces another one by the name in the table below (`dotprod+neon64`, for instance), or `scalar`, to compare them.
 
 | CPU | Kernel | Result |
 | --- | --- | --- |
