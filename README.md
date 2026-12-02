@@ -47,6 +47,20 @@ Long or multi-sentence text goes through `translate_long`, which splits it into 
 
 Two languages other than English are translated through English: chain two engines.
 
+## On the command line
+
+`cargo install --git https://github.com/Soflutionltd/lingojet --features cli --bin lingojet` installs the `lingojet` command. Models are downloaded once into the user cache folder, then it works offline.
+
+```sh
+lingojet translate --from en --to fr "Thanks for your message."
+cat notes.txt | lingojet translate --from en --to de          # line by line, empty lines kept
+lingojet translate --from en --to fr --html < page.html       # tags and links kept
+lingojet models add en ja                                     # download ahead of time
+lingojet models list
+```
+
+It suits scripts and plugins that run a program, such as a Lightroom plugin through `LrTasks.execute`. `lingojet site` translates a whole website (below).
+
 ## Translate a website
 
 `lingojet site` translates a built site (the `dist` or `build` folder) into other languages, on your machine or in CI: no API, no key, nothing sent anywhere. Each language gets a copy of every page in its own folder (`dist/en/`, `dist/de/`...).
@@ -171,6 +185,26 @@ val french = translator.translate("Thanks for your message. See you Thursday.")
 ```
 
 `translateTexts` translates several texts together (faster than one by one), `translateHtml` a page or fragment with its tags in place, `Translator.fromFiles` loads models the app ships, `cachedModels` and `removeModel` manage the downloaded ones. [`bindings/apple/build.sh`](bindings/apple/build.sh) builds `LingojetFFI.xcframework` (iOS, the simulator, macOS) for the Swift Package at the root of this repository; [`bindings/android/build.sh`](bindings/android/build.sh) builds the AAR (arm64-v8a, armeabi-v7a, x86_64; minSdk 24). Neither is published yet: build them from this repository.
+
+## Python and Node.js
+
+[`bindings/python`](bindings/python) is the `lingojet` Python package (PyO3, one wheel per platform for Python 3.10 and later), [`bindings/node`](bindings/node) the `lingojet-native` Node package (napi-rs). Neither is published yet: `maturin build --release` and `npm run build` build them.
+
+```python
+from lingojet import Translator
+
+translator = Translator.download("en", "fr")
+print(translator.translate("Thanks for your message."))
+```
+
+```js
+const { Translator } = require('lingojet-native')
+
+const translator = await Translator.download('en', 'fr')
+console.log(await translator.translate('Thanks for your message.'))
+```
+
+Python releases the GIL while it translates, so several threads translate at once; Node translates on libuv's thread pool and returns promises, so the event loop never waits.
 
 ## From C and other languages
 
