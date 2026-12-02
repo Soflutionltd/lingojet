@@ -55,7 +55,7 @@ export async function createTranslator(options) {
 	const waiting = new Map();
 	worker.addEventListener('message', ({ data }) => {
 		if (data.type === 'progress') {
-			options.onProgress?.({ file: data.file, loaded: data.loaded, total: data.total });
+			options.onProgress?.({ file: data.file, index: data.index, count: data.count, loaded: data.loaded, total: data.total });
 			return;
 		}
 		const call = waiting.get(data.id);
@@ -64,21 +64,32 @@ export async function createTranslator(options) {
 		if (data.ok) call.done(data.result);
 		else call.fail(new Error(`lingojet: ${data.error}`));
 	});
-	worker.addEventListener('error', (event) => {
-		for (const call of waiting.values()) call.fail(new Error(`lingojet: ${event.message}`));
+	/** Set once the worker is stopped or broken: calls then fail at once. @type {Error | null} */
+	let gone = null;
+	const stop = (error) => {
+		gone = error;
+		for (const call of waiting.values()) call.fail(error);
 		waiting.clear();
-	});
+	};
+	worker.addEventListener('error', (event) => stop(new Error(`lingojet: ${event.message}`)));
 	/** @param {Record<string, unknown>} message */
 	const ask = (message) =>
 		new Promise((done, fail) => {
+			if (gone) return fail(gone);
 			const id = next++;
 			waiting.set(id, { done, fail });
 			worker.postMessage({ ...message, id });
 		});
 
-	const info = /** @type {{ kernel: string, pivot: string | null }} */ (
-		await ask({ type: 'load', from, to, recordsUrl: options.recordsUrl, filesUrl: options.filesUrl })
-	);
+	/** @type {{ kernel: string, pivot: string | null }} */
+	let info;
+	try {
+		info = await ask({ type: 'load', from, to, recordsUrl: options.recordsUrl, filesUrl: options.filesUrl });
+	} catch (error) {
+		// A worker started here is not left running for nothing.
+		if (!options.worker) worker.terminate();
+		throw error;
+	}
 	return {
 		from,
 		to,
@@ -90,8 +101,7 @@ export async function createTranslator(options) {
 		rules: () => ask({ type: 'rules' }),
 		dispose: () => {
 			worker.terminate();
-			for (const call of waiting.values()) call.fail(new Error('lingojet: the translator was disposed'));
-			waiting.clear();
+			stop(new Error('lingojet: the translator was disposed'));
 		}
 	};
 }

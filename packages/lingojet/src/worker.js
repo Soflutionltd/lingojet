@@ -6,7 +6,7 @@
 //               { id, type: 'translateHtml', fragments }
 //               { id, type: 'rules' }
 // Messages out: { id, ok: true, result } | { id, ok: false, error }
-//               { type: 'progress', file, loaded, total }
+//               { type: 'progress', file, index, count, loaded, total }
 
 import init, {
 	Translator,
@@ -32,57 +32,73 @@ async function openCache() {
 	return typeof caches === 'undefined' ? null : caches.open(CACHE);
 }
 
-/** Mozilla's model list: from the network, or the cached copy offline. */
+/** Keep a copy in the cache; a cache that is full or refused (private mode) only means no copy. */
+async function keep(cache, url, response) {
+	try {
+		await cache?.put(url, response);
+	} catch {
+		// The download still serves this time.
+	}
+}
+
+/** The model list: from the network, or the cached copy offline. */
 async function records(url) {
 	const cache = await openCache();
+	let response;
 	try {
-		const response = await fetch(url);
+		response = await fetch(url);
 		if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-		await cache?.put(url, response.clone());
-		return await response.text();
 	} catch (error) {
 		const cached = await cache?.match(url);
 		if (cached) return cached.text();
 		throw error;
 	}
+	await keep(cache, url, response.clone());
+	return response.text();
 }
 
-/** A model file, downloaded once: its address names one version only. */
-async function file(spec, progress) {
-	const cache = await openCache();
-	let response = await cache?.match(spec.url);
-	const fromCache = Boolean(response);
-	if (!response) {
-		response = await fetch(spec.url);
-		if (!response.ok) throw new Error(`${spec.url}: HTTP ${response.status}`);
-	}
+/** The bytes of a response, telling `progress` how many arrived. @param {Response} response */
+async function bytesOf(response, progress) {
 	const total = Number(response.headers.get('content-length')) || 0;
-	const reader = response.clone().body?.getReader();
+	const reader = response.body?.getReader();
+	if (!reader) return new Uint8Array(await response.arrayBuffer());
 	const parts = [];
 	let loaded = 0;
-	if (reader) {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			parts.push(value);
-			loaded += value.length;
-			progress(spec.name, loaded, total);
-		}
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		parts.push(value);
+		loaded += value.length;
+		progress(loaded, Math.max(total, loaded));
 	}
-	const compressed = new Uint8Array(loaded);
+	const bytes = new Uint8Array(loaded);
 	let at = 0;
 	for (const part of parts) {
-		compressed.set(part, at);
+		bytes.set(part, at);
 		at += part.length;
 	}
-	let bytes;
-	try {
-		bytes = decompress(compressed, spec.sha256 ?? undefined);
-	} catch (error) {
-		await cache?.delete(spec.url);
-		throw error;
+	return bytes;
+}
+
+/**
+ * A model file, downloaded once (its address names one version only) and
+ * checked: a damaged copy in the cache is dropped and downloaded again.
+ */
+async function file(spec, progress) {
+	const cache = await openCache();
+	const cached = await cache?.match(spec.url);
+	if (cached) {
+		try {
+			return decompress(await bytesOf(cached, progress), spec.sha256 ?? undefined);
+		} catch {
+			await cache?.delete(spec.url);
+		}
 	}
-	if (!fromCache) await cache?.put(spec.url, response);
+	const response = await fetch(spec.url);
+	if (!response.ok) throw new Error(`${spec.url}: HTTP ${response.status}`);
+	const compressed = await bytesOf(response.clone(), progress);
+	const bytes = decompress(compressed, spec.sha256 ?? undefined);
+	await keep(cache, spec.url, response);
 	return bytes;
 }
 
@@ -90,15 +106,21 @@ async function load(message) {
 	await ready;
 	const plan = JSON.parse(modelPlan(await records(message.recordsUrl ?? `${MIRROR}/records.json`), message.from, message.to));
 	const mirror = String(message.filesUrl ?? MIRROR).replace(/\/+$/, '');
+	const specs = [];
 	for (const leg of plan.legs) {
 		for (const spec of [leg.model, leg.srcVocab, leg.trgVocab]) spec.url = spec.url.replace(MOZILLA_FILES, mirror);
+		specs.push(leg.model, leg.srcVocab);
+		if (leg.trgVocab.url !== leg.srcVocab.url) specs.push(leg.trgVocab);
 	}
-	const progress = (file, loaded, total) => postMessage({ type: 'progress', file, loaded, total });
+	// Progress over every file: the one it is at, out of how many, and that file's bytes.
+	const progress = (index) => (loaded, total) =>
+		postMessage({ type: 'progress', file: specs[index].name, index: index + 1, count: specs.length, loaded, total });
 	const legs = [];
+	let index = 0;
 	for (const leg of plan.legs) {
-		const model = await file(leg.model, progress);
-		const srcVocab = await file(leg.srcVocab, progress);
-		const trgVocab = leg.trgVocab.url === leg.srcVocab.url ? srcVocab : await file(leg.trgVocab, progress);
+		const model = await file(leg.model, progress(index++));
+		const srcVocab = await file(leg.srcVocab, progress(index++));
+		const trgVocab = leg.trgVocab.url === leg.srcVocab.url ? srcVocab : await file(leg.trgVocab, progress(index++));
 		legs.push(new Translator(model, srcVocab, trgVocab));
 	}
 	translator?.free();

@@ -1,8 +1,12 @@
 export interface Progress {
 	/** The file being downloaded. */
 	file: string;
+	/** Which file it is (from 1), out of `count`. */
+	index: number;
+	count: number;
+	/** Bytes of this file received so far. */
 	loaded: number;
-	/** 0 when the server does not say. */
+	/** Bytes of this file in all; `loaded` when the server does not say. */
 	total: number;
 }
 
