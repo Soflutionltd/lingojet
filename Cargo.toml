@@ -44,6 +44,9 @@ ureq = { version = "2", optional = true }
 # fall back to `BasicSegmenter`; the CLI and the wasm/npm build both enable it.
 icu_segmenter = { version = "2", optional = true }
 
+# HTML parsing and editing for the `html` feature (html5ever underneath).
+dom_query = { version = "0.30", optional = true }
+
 [features]
 # Fast by default. `gemmology` requests the SIMD kernel; build.rs compiles it for
 # the target when it can (aarch64 and x86_64 today, C++17 toolchain present) and otherwise
@@ -121,6 +124,10 @@ download = ["discovery", "dep:dirs"]
 # `download`. Off by default so embedders that supply their own client (Firefox,
 # wasm) don't pull a TLS stack.
 net = ["download", "dep:ureq"]
+
+# Translate HTML pages and keep their markup (`src/html.rs`): inline elements
+# go back around the words they covered, through the model's alignment.
+html = ["dep:dom_query"]
 
 # Unicode sentence segmentation for `Engine::translate_long` / `translate_segmented`
 # via `icu_segmenter` (UAX #29, CJK-capable). Off by default at the crate level: the

@@ -56,6 +56,9 @@ pub mod engine;
 /// surface; when neither is live it is a scalar-returning stub.
 #[cfg(any(feature = "gemmology", fast_gemm))]
 pub mod gemm;
+/// HTML translation that keeps the markup (feature `html`).
+#[cfg(feature = "html")]
+pub mod html;
 pub mod model;
 pub mod ops;
 pub mod segment;
@@ -82,3 +85,4 @@ pub mod fetch;
 pub mod lang;
 #[cfg(feature = "download")]
 pub mod loader;
+

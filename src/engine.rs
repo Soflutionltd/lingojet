@@ -328,6 +328,13 @@ impl Engine {
         self
     }
 
+    /// `text` as the source vocabulary normalizes it before tokenizing: the
+    /// string [`translate_aligned`](Engine::translate_aligned)'s source spans
+    /// index into.
+    pub fn normalize_source(&self, text: &str) -> String {
+        self.src_vocab.normalize(text)
+    }
+
     /// Expose source tokenization for debugging.
     pub fn src_ids(&self, text: &str) -> Vec<u32> {
         self.src_vocab.encode_with_eos(text)
@@ -1945,6 +1952,20 @@ impl Translation {
             Translation::Direct(engine) => engine.translate_long(text),
             Translation::Pivot { first, second, .. } => {
                 second.translate_long(&first.translate_long(text))
+            }
+        }
+    }
+
+    /// Translate several texts of any length, the sentences of all of them
+    /// together ([`Engine::translate_texts`]); a pivot runs each leg over the
+    /// whole batch.
+    pub fn translate_texts(&self, texts: &[&str]) -> Vec<String> {
+        match self {
+            Translation::Direct(engine) => engine.translate_texts(texts),
+            Translation::Pivot { first, second, .. } => {
+                let middle = first.translate_texts(texts);
+                let middle: Vec<&str> = middle.iter().map(String::as_str).collect();
+                second.translate_texts(&middle)
             }
         }
     }

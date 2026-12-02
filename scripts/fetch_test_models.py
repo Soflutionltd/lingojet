@@ -2,11 +2,12 @@
 """Download the translation models the tests run on into `models/<pair>/`.
 
 The end-to-end tests (`tests/translate.rs`, `tests/batched_*.rs`, ...) need
-real models. This fetches the released English to French and English to Russian
-models from Mozilla's registry and writes them uncompressed under
-`models/enfr/` and `models/enru/` (ignored by git). Each file is checked by the
-CRC of its gzip download and, where the registry lists one (the model), by its
-SHA-256. Files already present (and matching that SHA-256) are kept.
+real models. This fetches the released English to French, English to
+Russian and French to English models from Mozilla's registry and writes them
+uncompressed under `models/enfr/`, `models/enru/` and `models/fren/` (ignored
+by git); French to English and English to Russian also make a pivot, French
+to Russian, for tests/html.rs. Each file is checked by the CRC of its gzip
+download and, where the registry lists one (the model), by its SHA-256. Files already present (and matching that SHA-256) are kept.
 
     python3 scripts/fetch_test_models.py
 
@@ -25,7 +26,7 @@ REGISTRY = (
     "https://storage.googleapis.com/"
     "moz-fx-translations-data--303e-prod-translations-data/db/models.json"
 )
-PAIRS = ["en-fr", "en-ru"]
+PAIRS = ["en-fr", "en-ru", "fr-en"]
 STATUSES = ["Release", "Release Desktop", "Release Android"]
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "models"
 

@@ -1,0 +1,1237 @@
+//! HTML translation (feature `html`): translate a page and keep its markup.
+//!
+//! A page is cut into *runs*: the stretches of text and inline elements (`a`,
+//! `strong`, `em`, `span`...) between block elements (`p`, `h1`, `li`, `div`...).
+//! Each run is translated sentence by sentence, whole, so the model reads
+//! "Read our terms first." and not "Read", "our terms" and "first." apart. The
+//! inline elements are then put back around the words they covered: each word
+//! of the translation goes where the model's attention (the soft alignment of
+//! [`Engine::translate_aligned`]) says it came from, as Firefox does. A pivot
+//! (French to Russian through English) chains the two alignments.
+//!
+//! Left as they are: `script`, `style`, `template`, `pre`, `textarea`, and
+//! anything marked `translate="no"` or `class="notranslate"`. Code (`code`,
+//! `kbd`, `samp`, `var`), media and form fields inside a run keep their place,
+//! untranslated. Translated as plain text: the `title`, `alt`, `placeholder`
+//! and `aria-label` attributes, the value of buttons, the page title, its
+//! description and its social previews (`og:`, `twitter:`).
+//!
+//! Translation goes in two steps, so that a caller can keep a translation
+//! memory in between: [`Page::units`] lists the fragments of a page to
+//! translate (HTML, the same for the same text on every page),
+//! [`translate_fragments`] translates the ones the caller does not have yet,
+//! and [`Page::translate`] writes them into the page.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use dom_query::{Document, NodeRef};
+
+use crate::engine::{Engine, Translation};
+
+/// Elements whose content is never translated, nor looked into.
+const SKIPPED: &[&str] = &["script", "style", "template", "pre", "textarea", "head"];
+
+/// Elements kept whole inside a run: their content is not translated.
+const ATOMIC: &[&str] = &[
+    "code", "kbd", "samp", "var", "img", "picture", "svg", "math", "canvas", "video", "audio",
+    "iframe", "object", "embed", "input", "select", "wbr", "ruby", "meter", "progress",
+];
+
+/// Atomic elements whose text the model still reads, for the sentence to make
+/// sense ("Run `npm install` now"), before the element goes back unchanged.
+const READ_ALOUD: &[&str] = &["code", "kbd", "samp", "var"];
+
+/// Elements that sit inside a line of text.
+const INLINE: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "cite", "data", "del", "dfn", "em", "font", "i", "ins",
+    "label", "mark", "q", "s", "small", "span", "strong", "sub", "sup", "time", "u",
+];
+
+/// Attributes translated wherever they appear.
+const TEXT_ATTRIBUTES: &[&str] = &["title", "alt", "placeholder", "aria-label"];
+
+/// `<meta name=...>` and `<meta property=...>` whose `content` is translated.
+const TEXT_METAS: &[&str] = &[
+    "description",
+    "og:title",
+    "og:description",
+    "twitter:title",
+    "twitter:description",
+];
+
+/// Languages written right to left.
+const RIGHT_TO_LEFT: &[&str] = &["ar", "fa", "he", "ur", "ps", "sd", "yi", "dv", "ckb"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Left untouched, content included.
+    Skip,
+    /// Kept whole inside a run.
+    Atomic,
+    /// Part of a run, its text translated.
+    Inline,
+    /// A line break: it ends a run.
+    Break,
+    /// Holds runs of its own.
+    Block,
+}
+
+fn name_of(node: &NodeRef) -> String {
+    node.node_name()
+        .map(|name| name.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn untranslatable(node: &NodeRef) -> bool {
+    node.attr("translate")
+        .is_some_and(|value| value.eq_ignore_ascii_case("no"))
+        || node.has_class("notranslate")
+}
+
+fn kind(node: &NodeRef) -> Kind {
+    let name = name_of(node);
+    let name = name.as_str();
+    if SKIPPED.contains(&name) {
+        return Kind::Skip;
+    }
+    if name == "br" {
+        return Kind::Break;
+    }
+    if ATOMIC.contains(&name) {
+        return Kind::Atomic;
+    }
+    let inline = INLINE.contains(&name);
+    if untranslatable(node) {
+        return if inline { Kind::Atomic } else { Kind::Skip };
+    }
+    if inline && inline_inside(node) {
+        Kind::Inline
+    } else {
+        Kind::Block
+    }
+}
+
+/// Whether everything inside `node` can sit in a line of text.
+fn inline_inside(node: &NodeRef) -> bool {
+    node.children().iter().all(|child| {
+        !child.is_element() || matches!(kind(child), Kind::Inline | Kind::Atomic | Kind::Break)
+    })
+}
+
+/// ASCII whitespace, the only kind HTML collapses.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+/// `text` with each run of ASCII whitespace made one space, as a browser shows it.
+fn collapse(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if is_space(c) {
+            space = true;
+        } else {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+        }
+    }
+    if space {
+        out.push(' ');
+    }
+    out
+}
+
+fn escape_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_attribute(value: &str) -> String {
+    escape_text(value).replace('"', "&quot;")
+}
+
+/// Text from `escape_text` (or from a translation of it) back to plain text.
+fn unescape_text(html: &str) -> String {
+    html.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", "\u{a0}")
+        .replace("&amp;", "&")
+}
+
+/// The fragment that stands for a plain text (an attribute, the page title).
+fn text_unit(text: &str) -> Option<String> {
+    let text = collapse(text);
+    let text = text.trim_matches(' ');
+    (!text.is_empty()).then(|| escape_text(text))
+}
+
+fn has_text(node: &NodeRef) -> bool {
+    if node.is_text() {
+        return node.text().chars().any(|c| !is_space(c));
+    }
+    node.is_element() && kind(node) == Kind::Inline && node.children().iter().any(has_text)
+}
+
+/// The runs inside `container`, in order, each the nodes it is made of.
+fn runs<'a>(container: &NodeRef<'a>, out: &mut Vec<Vec<NodeRef<'a>>>) {
+    let mut run: Vec<NodeRef<'a>> = Vec::new();
+    let flush = |run: &mut Vec<NodeRef<'a>>, out: &mut Vec<Vec<NodeRef<'a>>>| {
+        if run.iter().any(has_text) {
+            out.push(std::mem::take(run));
+        } else {
+            run.clear();
+        }
+    };
+    for child in container.children() {
+        if child.is_text() || child.is_comment() {
+            run.push(child);
+        } else if child.is_element() {
+            match kind(&child) {
+                Kind::Inline | Kind::Atomic => run.push(child),
+                Kind::Break | Kind::Skip => flush(&mut run, out),
+                Kind::Block => {
+                    flush(&mut run, out);
+                    runs(&child, out);
+                }
+            }
+        }
+    }
+    flush(&mut run, out);
+}
+
+/// Serialize the nodes of a run as the fragment that stands for it: text with
+/// its whitespace collapsed, inline elements rebuilt, atomic ones as they are.
+fn serialize(node: &NodeRef, out: &mut String) {
+    if node.is_text() {
+        out.push_str(&escape_text(&collapse(&node.text())));
+    } else if node.is_element() && kind(node) == Kind::Inline {
+        let name = name_of(node);
+        out.push('<');
+        out.push_str(&name);
+        for attribute in node.attrs() {
+            out.push(' ');
+            out.push_str(&attribute.name.local);
+            out.push_str("=\"");
+            out.push_str(&escape_attribute(&attribute.value));
+            out.push('"');
+        }
+        out.push('>');
+        for child in node.children() {
+            serialize(&child, out);
+        }
+        out.push_str("</");
+        out.push_str(&name);
+        out.push('>');
+    } else {
+        out.push_str(&node.html());
+    }
+}
+
+/// The fragment of a run, and the whitespace around it in the page.
+fn run_unit(run: &[NodeRef]) -> (String, String, String) {
+    let mut fragment = String::new();
+    for node in run {
+        serialize(node, &mut fragment);
+    }
+    let edge = |node: Option<&NodeRef>, leading: bool| -> String {
+        let Some(node) = node.filter(|node| node.is_text()) else {
+            return String::new();
+        };
+        let text = node.text();
+        let kept = if leading {
+            text.trim_start_matches(is_space)
+        } else {
+            text.trim_end_matches(is_space)
+        };
+        let spaces = text.len() - kept.len();
+        if leading {
+            text[..spaces].to_string()
+        } else {
+            text[text.len() - spaces..].to_string()
+        }
+    };
+    let lead = edge(run.first(), true);
+    let trail = edge(run.last(), false);
+    (fragment.trim_matches(' ').to_string(), lead, trail)
+}
+
+/// Where a plain-text unit sits in a page.
+enum TextSlot {
+    Attribute(&'static str),
+    Title,
+}
+
+/// The elements whose attributes or text are translated as plain text, with
+/// their unit, outside the skipped parts of the page.
+fn text_units<'a>(doc: &'a Document) -> Vec<(NodeRef<'a>, TextSlot, String)> {
+    let mut out = Vec::new();
+    for title in doc.select("head > title").nodes() {
+        if let Some(unit) = text_unit(&title.text()) {
+            out.push((*title, TextSlot::Title, unit));
+        }
+    }
+    for meta in doc.select("meta[content]").nodes() {
+        let key = meta
+            .attr("name")
+            .or_else(|| meta.attr("property"))
+            .map(|key| key.to_ascii_lowercase())
+            .unwrap_or_default();
+        if TEXT_METAS.contains(&key.as_str()) {
+            if let Some(unit) = meta.attr("content").and_then(|value| text_unit(&value)) {
+                out.push((*meta, TextSlot::Attribute("content"), unit));
+            }
+        }
+    }
+    let Some(body) = doc.select("body").nodes().first().copied() else {
+        return out;
+    };
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        if !node.is_element() || matches!(kind(&node), Kind::Skip) || untranslatable(&node) {
+            continue;
+        }
+        for name in TEXT_ATTRIBUTES {
+            if let Some(unit) = node.attr(name).and_then(|value| text_unit(&value)) {
+                out.push((node, TextSlot::Attribute(name), unit));
+            }
+        }
+        let button = name_of(&node) == "input"
+            && node.attr("type").is_some_and(|kind| {
+                ["submit", "button", "reset"].contains(&kind.to_ascii_lowercase().as_str())
+            });
+        if button {
+            if let Some(unit) = node.attr("value").and_then(|value| text_unit(&value)) {
+                out.push((node, TextSlot::Attribute("value"), unit));
+            }
+        }
+        let mut children = node.element_children();
+        children.reverse();
+        stack.extend(children);
+    }
+    out
+}
+
+/// An HTML page to translate.
+pub struct Page {
+    doc: Document,
+}
+
+impl Page {
+    /// Parse a whole page (a fragment gets the `html`, `head` and `body` a
+    /// browser would give it).
+    pub fn parse(html: &str) -> Page {
+        Page {
+            doc: Document::from(html),
+        }
+    }
+
+    fn runs(&self) -> Vec<Vec<NodeRef<'_>>> {
+        let mut out = Vec::new();
+        for body in self.doc.select("body").nodes() {
+            runs(body, &mut out);
+        }
+        out
+    }
+
+    /// The fragments of the page to translate, in order (repeats included).
+    pub fn units(&self) -> Vec<String> {
+        let mut units: Vec<String> = self
+            .runs()
+            .iter()
+            .map(|run| run_unit(run).0)
+            .filter(|unit| !unit.is_empty())
+            .collect();
+        units.extend(text_units(&self.doc).into_iter().map(|(_, _, unit)| unit));
+        units
+    }
+
+    /// Put the translations of the page's [`units`](Page::units) in place and
+    /// mark the page as written in `lang` (`lang`, and `dir` for a language
+    /// written right to left). Fails, changing nothing, when a unit has no
+    /// translation.
+    pub fn translate(
+        &self,
+        translations: &HashMap<String, String>,
+        lang: &str,
+    ) -> Result<(), String> {
+        let missing = self
+            .units()
+            .into_iter()
+            .find(|unit| !translations.contains_key(unit));
+        if let Some(unit) = missing {
+            return Err(format!("no translation for {unit:?}"));
+        }
+        for run in self.runs() {
+            let (unit, lead, trail) = run_unit(&run);
+            if unit.is_empty() {
+                continue;
+            }
+            let first = &run[0];
+            first.before_html(format!("{lead}{}{trail}", translations[&unit]));
+            for node in &run {
+                node.remove_from_parent();
+            }
+        }
+        // After the runs: the elements they bring back carry their attributes
+        // untranslated, as the ones around them still do.
+        for (node, slot, unit) in text_units(&self.doc) {
+            let Some(text) = translations.get(&unit) else {
+                return Err(format!("no translation for {unit:?}"));
+            };
+            let text = unescape_text(text);
+            match slot {
+                TextSlot::Attribute(name) => node.set_attr(name, &text),
+                TextSlot::Title => node.set_text(text),
+            }
+        }
+        let root = self.doc.html_root();
+        root.set_attr("lang", lang);
+        let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+        if RIGHT_TO_LEFT.contains(&primary) {
+            root.set_attr("dir", "rtl");
+        } else if root.attr("dir").is_some() {
+            root.set_attr("dir", "ltr");
+        }
+        Ok(())
+    }
+
+    /// Change URLs in the page: `rewrite(tag, attribute, value)` returns the new
+    /// value of a `href`, `src`, `srcset`, `poster` or `action`, or `None` to
+    /// leave it.
+    pub fn rewrite_urls(&self, rewrite: &dyn Fn(&str, &str, &str) -> Option<String>) {
+        for attribute in ["href", "src", "srcset", "poster", "action"] {
+            for node in self.doc.select(&format!("[{attribute}]")).nodes() {
+                let tag = name_of(node);
+                let Some(value) = node.attr(attribute) else {
+                    continue;
+                };
+                if let Some(new) = rewrite(&tag, attribute, &value) {
+                    node.set_attr(attribute, &new);
+                }
+            }
+        }
+    }
+
+    /// Set the page's alternate languages (`<link rel="alternate" hreflang>`),
+    /// replacing any it had.
+    pub fn set_alternates(&self, alternates: &[(String, String)]) {
+        for link in self.doc.select("link[rel=alternate][hreflang]").nodes() {
+            link.remove_from_parent();
+        }
+        let Some(head) = self.doc.select("head").nodes().first().copied() else {
+            return;
+        };
+        let links: String = alternates
+            .iter()
+            .map(|(lang, href)| {
+                format!(
+                    "<link rel=\"alternate\" hreflang=\"{}\" href=\"{}\">",
+                    escape_attribute(lang),
+                    escape_attribute(href)
+                )
+            })
+            .collect();
+        head.append_html(links);
+    }
+
+    /// Set an attribute on `<body>` (`data-sveltekit-reload`, say).
+    pub fn set_body_attribute(&self, name: &str, value: &str) {
+        for body in self.doc.select("body").nodes() {
+            body.set_attr(name, value);
+        }
+    }
+
+    /// The page as HTML.
+    pub fn html(&self) -> String {
+        self.doc.html().to_string()
+    }
+}
+
+/// Translate one page whole, with no memory: the units, then the page.
+pub fn translate_page(translation: &Translation, html: &str, lang: &str) -> Result<String, String> {
+    let page = Page::parse(html);
+    let mut units = page.units();
+    units.sort();
+    units.dedup();
+    let sources: Vec<&str> = units.iter().map(String::as_str).collect();
+    let translated = translate_fragments(translation, &sources);
+    let translations: HashMap<String, String> = units.into_iter().zip(translated).collect();
+    page.translate(&translations, lang)?;
+    Ok(page.html())
+}
+
+/// An inline element of a fragment.
+struct Element {
+    name: String,
+    attributes: Vec<(String, String)>,
+    parent: Option<usize>,
+}
+
+/// A stretch of a fragment's plain text, or an element kept whole.
+struct Piece {
+    /// Byte range in the fragment's plain text (empty for an element the
+    /// model does not read).
+    range: Range<usize>,
+    /// The inline elements around it, outermost first.
+    stack: Vec<usize>,
+    /// The HTML of an element kept whole.
+    atomic: Option<String>,
+}
+
+enum Job {
+    /// Nothing to translate: the pieces as they are.
+    Keep,
+    /// One stretch of text in one place: translated in a batch.
+    Plain(usize),
+    /// Several places: translated with the alignment.
+    Aligned(usize),
+}
+
+struct Sentence {
+    range: Range<usize>,
+    job: Job,
+    /// The pieces in it, in order.
+    pieces: Vec<usize>,
+    /// The pieces without text placed in it, with their offset in it.
+    anchors: Vec<(usize, usize)>,
+}
+
+/// A fragment ready to translate.
+struct Prepared {
+    elements: Vec<Element>,
+    pieces: Vec<Piece>,
+    plain: String,
+    lead: bool,
+    trail: bool,
+    sentences: Vec<Sentence>,
+}
+
+/// What a sentence to translate with its alignment carries: its text, where
+/// each piece starts in it, and where the pieces without text sit.
+struct AlignedJob {
+    text: String,
+    labels: Vec<(usize, usize)>,
+    anchors: Vec<(usize, usize)>,
+}
+
+fn top_nodes(doc: &Document) -> Vec<NodeRef<'_>> {
+    let children = doc.root().children();
+    match children.as_slice() {
+        [only] if only.is_element() && name_of(only) == "html" => only.children(),
+        _ => children,
+    }
+}
+
+fn push_text(plain: &mut String, text: &str) -> Range<usize> {
+    let mut text = collapse(text);
+    if (plain.is_empty() || plain.ends_with(' ')) && text.starts_with(' ') {
+        text.remove(0);
+    }
+    let start = plain.len();
+    plain.push_str(&text);
+    start..plain.len()
+}
+
+fn gather(node: &NodeRef, stack: &[usize], prepared: &mut Prepared) {
+    if node.is_text() {
+        let range = push_text(&mut prepared.plain, &node.text());
+        prepared.pieces.push(Piece {
+            range,
+            stack: stack.to_vec(),
+            atomic: None,
+        });
+        return;
+    }
+    if node.is_element() && kind(node) == Kind::Inline {
+        let id = prepared.elements.len();
+        prepared.elements.push(Element {
+            name: name_of(node),
+            attributes: node
+                .attrs()
+                .iter()
+                .map(|attribute| {
+                    (
+                        attribute.name.local.to_string(),
+                        attribute.value.to_string(),
+                    )
+                })
+                .collect(),
+            parent: stack.last().copied(),
+        });
+        let mut inner = stack.to_vec();
+        inner.push(id);
+        for child in node.children() {
+            gather(&child, &inner, prepared);
+        }
+        return;
+    }
+    // Code, and words not to translate (a brand), are read by the model for
+    // the sentence to make sense and to find their place, then kept as they are.
+    let read = node.is_element()
+        && (READ_ALOUD.contains(&name_of(node).as_str())
+            || (INLINE.contains(&name_of(node).as_str()) && untranslatable(node)));
+    let range = if read {
+        push_text(&mut prepared.plain, &node.text())
+    } else {
+        prepared.plain.len()..prepared.plain.len()
+    };
+    prepared.pieces.push(Piece {
+        range,
+        stack: stack.to_vec(),
+        atomic: Some(node.html().to_string()),
+    });
+}
+
+fn segment(text: &str) -> Vec<crate::segment::Span> {
+    #[cfg(feature = "icu-segmenter")]
+    let segmenter = crate::segment::IcuSegmenter::new();
+    #[cfg(not(feature = "icu-segmenter"))]
+    let segmenter = crate::segment::BasicSegmenter;
+    crate::segment::Segmenter::sentences(&segmenter, text)
+}
+
+fn prepare(
+    fragment: &str,
+    plain_jobs: &mut Vec<String>,
+    aligned_jobs: &mut Vec<AlignedJob>,
+) -> Prepared {
+    let doc = Document::fragment(fragment);
+    let mut prepared = Prepared {
+        elements: Vec::new(),
+        pieces: Vec::new(),
+        plain: String::new(),
+        lead: false,
+        trail: false,
+        sentences: Vec::new(),
+    };
+    for node in top_nodes(&doc) {
+        gather(&node, &[], &mut prepared);
+    }
+    // The whitespace around the whole fragment stays outside it.
+    if prepared.plain.ends_with(' ') {
+        prepared.plain.pop();
+        prepared.trail = true;
+    }
+    if prepared.plain.starts_with(' ') {
+        prepared.plain.remove(0);
+        prepared.lead = true;
+        for piece in &mut prepared.pieces {
+            piece.range = piece.range.start.saturating_sub(1)..piece.range.end.saturating_sub(1);
+        }
+    }
+    let len = prepared.plain.len();
+    for piece in &mut prepared.pieces {
+        piece.range = piece.range.start.min(len)..piece.range.end.min(len);
+    }
+
+    let spans = segment(&prepared.plain);
+    let mut sentences: Vec<Sentence> = spans
+        .iter()
+        .map(|span| Sentence {
+            range: span.start..span.end,
+            job: Job::Keep,
+            pieces: Vec::new(),
+            anchors: Vec::new(),
+        })
+        .collect();
+    if sentences.is_empty() {
+        sentences.push(Sentence {
+            range: 0..len,
+            job: Job::Keep,
+            pieces: Vec::new(),
+            anchors: Vec::new(),
+        });
+    }
+    for (index, piece) in prepared.pieces.iter().enumerate() {
+        // An element kept whole goes where the words it was read as went, or
+        // else before the translation of what followed it.
+        if piece.atomic.is_some() {
+            let at = piece.range.start;
+            let place = sentences
+                .iter()
+                .position(|sentence| at < sentence.range.end)
+                .unwrap_or(sentences.len() - 1);
+            let sentence = &mut sentences[place];
+            let offset = at.clamp(sentence.range.start, sentence.range.end) - sentence.range.start;
+            sentence.anchors.push((offset, index));
+        }
+        if !piece.range.is_empty() {
+            for sentence in &mut sentences {
+                if piece.range.start < sentence.range.end && sentence.range.start < piece.range.end
+                {
+                    sentence.pieces.push(index);
+                }
+            }
+        }
+    }
+    for sentence in &mut sentences {
+        let text = &prepared.plain[sentence.range.clone()];
+        let wording = sentence.pieces.iter().any(|&index| {
+            let piece = &prepared.pieces[index];
+            piece.atomic.is_none()
+                && prepared.plain[piece.range.clone()]
+                    .chars()
+                    .any(|c| !c.is_whitespace())
+        });
+        sentence.job = if !wording {
+            Job::Keep
+        } else if sentence.pieces.len() == 1 && sentence.anchors.is_empty() {
+            plain_jobs.push(text.to_string());
+            Job::Plain(plain_jobs.len() - 1)
+        } else {
+            let labels = sentence
+                .pieces
+                .iter()
+                .map(|&index| {
+                    let start = prepared.pieces[index].range.start.max(sentence.range.start);
+                    (start - sentence.range.start, index)
+                })
+                .collect();
+            aligned_jobs.push(AlignedJob {
+                text: text.to_string(),
+                labels,
+                anchors: sentence.anchors.clone(),
+            });
+            Job::Aligned(aligned_jobs.len() - 1)
+        };
+    }
+    prepared.sentences = sentences;
+    prepared
+}
+
+/// A translated sentence with, for each target token, the source piece it
+/// came from.
+struct Projection {
+    text: String,
+    /// Byte range in `text`, and label of the source it was aligned to.
+    tokens: Vec<(Range<usize>, usize)>,
+    /// For each anchor: the token it goes before (`tokens.len()`: at the end),
+    /// and its label.
+    anchors: Vec<(usize, usize)>,
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+/// Byte offset of each UTF-16 offset of `text` (the next char boundary for an
+/// offset inside a surrogate pair).
+fn byte_at_utf16(text: &str) -> Vec<usize> {
+    let mut map = Vec::with_capacity(text.len() + 1);
+    for (byte, c) in text.char_indices() {
+        for _ in 0..c.len_utf16() {
+            map.push(byte);
+        }
+    }
+    map.push(text.len());
+    map
+}
+
+/// Translate `text` with `engine` and label each target token with the label of
+/// the source text it was aligned to: `labels` are (byte offset in `text`
+/// where a label starts, label), in order; `anchors` are (byte offset, label)
+/// of points without text. `None` when the sentence is longer than the model's
+/// window (the aligned path does not wrap).
+fn project(
+    engine: &Engine,
+    text: &str,
+    labels: &[(usize, usize)],
+    anchors: &[(usize, usize)],
+) -> Option<Projection> {
+    let aligned = engine.translate_aligned(text);
+    let sources = aligned.source_tokens.len().checked_sub(1)?;
+    if sources > crate::segment::MAX_SOURCE_TOKENS || labels.is_empty() {
+        return None;
+    }
+    let normalized = |byte: usize| {
+        if byte == 0 {
+            0
+        } else {
+            utf16_len(&engine.normalize_source(&text[..byte]))
+        }
+    };
+    let starts: Vec<(usize, usize)> = labels
+        .iter()
+        .map(|&(byte, label)| (normalized(byte), label))
+        .collect();
+    let source_label: Vec<usize> = aligned.source_tokens[..sources]
+        .iter()
+        .map(|token| {
+            let middle = token.begin + token.end;
+            starts
+                .iter()
+                .rev()
+                .find(|(start, _)| 2 * start <= middle)
+                .unwrap_or(&starts[0])
+                .1
+        })
+        .collect();
+
+    let mut targets = aligned.target_tokens.len();
+    let end16 = utf16_len(&aligned.target_text);
+    if aligned
+        .target_tokens
+        .last()
+        .is_some_and(|token| token.begin == token.end && token.end == end16)
+    {
+        targets -= 1;
+    }
+    let bytes = byte_at_utf16(&aligned.target_text);
+    let mut origin = Vec::with_capacity(targets);
+    let mut tokens = Vec::with_capacity(targets);
+    for (token, row) in aligned.target_tokens[..targets]
+        .iter()
+        .zip(&aligned.alignments)
+    {
+        let source = (0..sources)
+            .max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a)))
+            .unwrap_or(0);
+        origin.push(source);
+        let label = source_label.get(source).copied().unwrap_or(starts[0].1);
+        tokens.push((bytes[token.begin]..bytes[token.end], label));
+    }
+    let anchors = anchors
+        .iter()
+        .map(|&(byte, label)| {
+            let at = normalized(byte);
+            let source = aligned.source_tokens[..sources]
+                .iter()
+                .position(|token| token.begin >= at)
+                .unwrap_or(sources);
+            let before = origin
+                .iter()
+                .position(|&from| from >= source)
+                .unwrap_or(tokens.len());
+            (before, label)
+        })
+        .collect();
+    Some(Projection {
+        text: aligned.target_text,
+        tokens,
+        anchors,
+    })
+}
+
+/// [`project`] through a direct model or a pivot.
+fn project_translation(translation: &Translation, job: &AlignedJob) -> Option<Projection> {
+    match translation {
+        Translation::Direct(engine) => project(engine, &job.text, &job.labels, &job.anchors),
+        Translation::Pivot { first, second, .. } => {
+            let middle = project(first, &job.text, &job.labels, &job.anchors)?;
+            let labels: Vec<(usize, usize)> = middle
+                .tokens
+                .iter()
+                .map(|(range, label)| (range.start, *label))
+                .collect();
+            let anchors: Vec<(usize, usize)> = middle
+                .anchors
+                .iter()
+                .map(|&(before, label)| {
+                    let byte = middle
+                        .tokens
+                        .get(before)
+                        .map_or(middle.text.len(), |(range, _)| range.start);
+                    (byte, label)
+                })
+                .collect();
+            project(second, &middle.text, &labels, &anchors)
+        }
+    }
+}
+
+/// A piece of output: text or HTML, inside a stack of inline elements.
+struct Item {
+    html: String,
+    text: bool,
+    stack: Vec<usize>,
+}
+
+/// The element path from the outermost to `id`.
+fn path(elements: &[Element], id: usize) -> Vec<usize> {
+    let mut path = vec![id];
+    let mut at = id;
+    while let Some(parent) = elements[at].parent {
+        path.push(parent);
+        at = parent;
+    }
+    path.reverse();
+    path
+}
+
+/// Give each slot (its source piece) the elements around it in the
+/// translation: each element spans from the first to the last slot that came
+/// from inside it, within its parent and after its previous sibling, so the
+/// output nests and each element appears once.
+fn stacks(prepared: &Prepared, slot_pieces: &[usize]) -> Vec<Vec<usize>> {
+    let mut stacks = vec![Vec::new(); slot_pieces.len()];
+    let mut ranges: Vec<Option<(usize, usize)>> = vec![None; prepared.elements.len()];
+    let mut last_end: HashMap<Option<usize>, usize> = HashMap::new();
+    for (id, element) in prepared.elements.iter().enumerate() {
+        let inside: Vec<usize> = slot_pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, &piece)| prepared.pieces[piece].stack.contains(&id))
+            .map(|(slot, _)| slot)
+            .collect();
+        let (Some(&first), Some(&last)) = (inside.first(), inside.last()) else {
+            continue;
+        };
+        let (mut start, mut end) = (first, last);
+        if let Some(parent) = element.parent {
+            let Some((parent_start, parent_end)) = ranges[parent] else {
+                continue;
+            };
+            start = start.max(parent_start);
+            end = end.min(parent_end);
+        }
+        if let Some(&previous) = last_end.get(&element.parent) {
+            start = start.max(previous + 1);
+        }
+        if start > end {
+            continue;
+        }
+        ranges[id] = Some((start, end));
+        last_end.insert(element.parent, end);
+        let path = path(&prepared.elements, id);
+        for stack in &mut stacks[start..=end] {
+            *stack = path.clone();
+        }
+    }
+    stacks
+}
+
+/// The words of a translation: runs of tokens a word is cut into ("L",
+/// "ingo", "jet"), each the token range and the label most of its tokens
+/// came from (the first one's on a tie). Punctuation stands alone.
+fn words(projection: &Projection) -> Vec<(Range<usize>, usize)> {
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    let mut previous_end: Option<char> = None;
+    for (index, (range, _)) in projection.tokens.iter().enumerate() {
+        let text = &projection.text[range.clone()];
+        let first = text.chars().next();
+        let continues = match (previous_end, first) {
+            (Some(end), Some(first)) => end.is_alphanumeric() && first.is_alphanumeric(),
+            // An empty token (a later byte of a char) stays with its word.
+            (_, None) => !groups.is_empty(),
+            _ => false,
+        };
+        match groups.last_mut() {
+            Some(group) if continues => group.end = index + 1,
+            _ => groups.push(index..index + 1),
+        }
+        if let Some(last) = text.chars().last() {
+            previous_end = Some(last);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            let mut counts: Vec<(usize, usize)> = Vec::new();
+            for (_, label) in &projection.tokens[group.clone()] {
+                match counts.iter_mut().find(|(seen, _)| seen == label) {
+                    Some((_, count)) => *count += 1,
+                    None => counts.push((*label, 1)),
+                }
+            }
+            let best = counts.iter().map(|(_, count)| *count).max().unwrap_or(0);
+            let label = counts
+                .iter()
+                .find(|(_, count)| *count == best)
+                .map_or(projection.tokens[group.start].1, |(label, _)| *label);
+            (group, label)
+        })
+        .collect()
+}
+
+/// The output of one sentence translated with its alignment.
+fn aligned_items(prepared: &Prepared, projection: &Projection) -> Vec<Item> {
+    let words = words(projection);
+    let atomic = |piece: usize| prepared.pieces[piece].atomic.is_some();
+    // An element read aloud goes where its words went; the anchors place the
+    // others, and those whose words the translation lost.
+    let worded: HashSet<usize> = words
+        .iter()
+        .map(|(_, label)| *label)
+        .filter(|&label| atomic(label))
+        .collect();
+    let mut anchors: Vec<(usize, usize)> = projection
+        .anchors
+        .iter()
+        .copied()
+        .filter(|(_, piece)| !worded.contains(piece))
+        .collect();
+    anchors.sort_by_key(|&(before, _)| before);
+
+    // (html, is text, source piece)
+    let mut slots: Vec<(String, bool, usize)> = Vec::new();
+    let mut placed: HashSet<usize> = HashSet::new();
+    let mut next_anchor = 0;
+    let mut place = |piece: usize, space: bool, slots: &mut Vec<(String, bool, usize)>| {
+        if placed.insert(piece) {
+            if space {
+                slots.push((" ".to_string(), true, piece));
+            }
+            let html = prepared.pieces[piece].atomic.clone().unwrap_or_default();
+            slots.push((html, false, piece));
+        }
+    };
+    for (group, label) in &words {
+        while next_anchor < anchors.len() && anchors[next_anchor].0 <= group.start {
+            place(anchors[next_anchor].1, false, &mut slots);
+            next_anchor += 1;
+        }
+        let start = projection.tokens[group.start].0.start;
+        let end = projection.tokens[group.end - 1].0.end;
+        let word = &projection.text[start..end];
+        if atomic(*label) {
+            place(*label, word.starts_with(char::is_whitespace), &mut slots);
+        } else {
+            slots.push((escape_text(word), true, *label));
+        }
+    }
+    for &(_, piece) in &anchors[next_anchor..] {
+        place(piece, false, &mut slots);
+    }
+    let pieces: Vec<usize> = slots.iter().map(|slot| slot.2).collect();
+    let stacks = stacks(prepared, &pieces);
+    slots
+        .into_iter()
+        .zip(stacks)
+        .map(|((html, text, _), stack)| Item { html, text, stack })
+        .collect()
+}
+
+/// The output of a sentence too long for the aligned path: each stretch of
+/// text translated on its own.
+fn piecewise_items(
+    translation: &Translation,
+    prepared: &Prepared,
+    sentence: &Sentence,
+) -> Vec<Item> {
+    let mut items = Vec::new();
+    for index in entries(prepared, sentence) {
+        let piece = &prepared.pieces[index];
+        let html = match &piece.atomic {
+            Some(html) => html.clone(),
+            None => {
+                let start = piece.range.start.max(sentence.range.start);
+                let end = piece.range.end.min(sentence.range.end);
+                let text = &prepared.plain[start..end];
+                let translated = translation
+                    .translate_texts(&[text.trim()])
+                    .pop()
+                    .unwrap_or_default();
+                let lead = if text.starts_with(' ') { " " } else { "" };
+                let trail = if text.ends_with(' ') { " " } else { "" };
+                escape_text(&format!("{lead}{translated}{trail}"))
+            }
+        };
+        items.push(Item {
+            html,
+            text: piece.atomic.is_none(),
+            stack: piece.stack.clone(),
+        });
+    }
+    items
+}
+
+/// The pieces of a sentence in order, each once.
+fn entries(prepared: &Prepared, sentence: &Sentence) -> Vec<usize> {
+    let mut entries: Vec<(usize, usize)> = sentence
+        .pieces
+        .iter()
+        .map(|&piece| (prepared.pieces[piece].range.start, piece))
+        .chain(
+            sentence
+                .anchors
+                .iter()
+                .map(|&(offset, piece)| (sentence.range.start + offset, piece)),
+        )
+        .collect();
+    entries.sort();
+    let mut seen = HashSet::new();
+    entries
+        .into_iter()
+        .map(|(_, piece)| piece)
+        .filter(|piece| seen.insert(*piece))
+        .collect()
+}
+
+/// The output of a sentence with nothing to translate.
+fn kept_items(prepared: &Prepared, sentence: &Sentence) -> Vec<Item> {
+    entries(prepared, sentence)
+        .into_iter()
+        .map(|index| {
+            let piece = &prepared.pieces[index];
+            let html = match &piece.atomic {
+                Some(html) => html.clone(),
+                None => {
+                    let start = piece.range.start.max(sentence.range.start);
+                    let end = piece.range.end.min(sentence.range.end);
+                    escape_text(&prepared.plain[start..end])
+                }
+            };
+            Item {
+                html,
+                text: piece.atomic.is_none(),
+                stack: piece.stack.clone(),
+            }
+        })
+        .collect()
+}
+
+fn open_tag(element: &Element, reopened: bool) -> String {
+    let mut tag = format!("<{}", element.name);
+    for (name, value) in &element.attributes {
+        if reopened && name == "id" {
+            continue;
+        }
+        tag.push_str(&format!(" {name}=\"{}\"", escape_attribute(value)));
+    }
+    tag.push('>');
+    tag
+}
+
+/// Write the items, opening and closing the inline elements between them.
+fn emit(prepared: &Prepared, items: &[Item]) -> String {
+    let mut out = String::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut opened: HashSet<usize> = HashSet::new();
+    for item in items {
+        let common = open
+            .iter()
+            .zip(&item.stack)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while open.len() > common {
+            let id = open.pop().unwrap_or_default();
+            out.push_str(&format!("</{}>", prepared.elements[id].name));
+        }
+        let mut html = item.html.as_str();
+        if item.stack.len() > common && item.text {
+            // A space before the first word of an element goes outside it.
+            let kept = html.trim_start_matches(' ');
+            out.push_str(&html[..html.len() - kept.len()]);
+            html = kept;
+        }
+        for &id in &item.stack[common..] {
+            out.push_str(&open_tag(&prepared.elements[id], !opened.insert(id)));
+            open.push(id);
+        }
+        out.push_str(html);
+    }
+    while let Some(id) = open.pop() {
+        out.push_str(&format!("</{}>", prepared.elements[id].name));
+    }
+    out
+}
+
+/// Translate HTML fragments (the [`Page::units`] of pages), keeping their
+/// inline markup. Sentences in a single stretch of text go through one batch
+/// ([`Translation::translate_texts`]); those across several inline elements
+/// through the alignment, spread over the CPU cores.
+pub fn translate_fragments(translation: &Translation, fragments: &[&str]) -> Vec<String> {
+    let mut plain_jobs: Vec<String> = Vec::new();
+    let mut aligned_jobs: Vec<AlignedJob> = Vec::new();
+    let prepared: Vec<Prepared> = fragments
+        .iter()
+        .map(|fragment| prepare(fragment, &mut plain_jobs, &mut aligned_jobs))
+        .collect();
+
+    let plain_sources: Vec<&str> = plain_jobs.iter().map(String::as_str).collect();
+    let plain_done = translation.translate_texts(&plain_sources);
+
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(aligned_jobs.len().max(1));
+    let chunk = aligned_jobs.len().div_ceil(workers).max(1);
+    let aligned_done: Vec<Option<Projection>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = aligned_jobs
+            .chunks(chunk)
+            .map(|jobs| {
+                scope.spawn(move || {
+                    jobs.iter()
+                        .map(|job| project_translation(translation, job))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+
+    prepared
+        .iter()
+        .map(|prepared| {
+            let mut items: Vec<Item> = Vec::new();
+            let mut previous_end: Option<usize> = None;
+            for sentence in &prepared.sentences {
+                let sentence_items = match sentence.job {
+                    Job::Keep => kept_items(prepared, sentence),
+                    Job::Plain(index) => {
+                        let piece = &prepared.pieces[sentence.pieces[0]];
+                        vec![Item {
+                            html: escape_text(&plain_done[index]),
+                            text: true,
+                            stack: piece.stack.clone(),
+                        }]
+                    }
+                    Job::Aligned(index) => match &aligned_done[index] {
+                        Some(projection) => aligned_items(prepared, projection),
+                        None => piecewise_items(translation, prepared, sentence),
+                    },
+                };
+                if let Some(end) = previous_end {
+                    let gap = &prepared.plain[end..sentence.range.start];
+                    if !gap.is_empty() {
+                        let before = items
+                            .last()
+                            .map(|item| item.stack.clone())
+                            .unwrap_or_default();
+                        let after = sentence_items
+                            .first()
+                            .map(|item| item.stack.clone())
+                            .unwrap_or_default();
+                        let common = before
+                            .iter()
+                            .zip(&after)
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        items.push(Item {
+                            html: escape_text(gap),
+                            text: true,
+                            stack: before[..common].to_vec(),
+                        });
+                    }
+                }
+                previous_end = Some(sentence.range.end);
+                items.extend(sentence_items);
+            }
+            let body = emit(prepared, &items);
+            let lead = if prepared.lead { " " } else { "" };
+            let trail = if prepared.trail { " " } else { "" };
+            format!("{lead}{body}{trail}")
+        })
+        .collect()
+}

@@ -1,0 +1,205 @@
+#![cfg(all(feature = "html", not(target_arch = "wasm32")))]
+//! HTML translation on real models: the words are the model's own
+//! translation of the plain text, and the markup goes back around them.
+
+#[macro_use]
+mod models;
+
+use std::collections::HashMap;
+
+use lingojet::engine::{Engine, Translation};
+use lingojet::html::{translate_fragments, translate_page, Page};
+
+fn load(pair: &str, model: &str, vocab: &str) -> Option<Engine> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/models/");
+    let (model, vocab) = (
+        format!("{dir}{pair}/{model}"),
+        format!("{dir}{pair}/{vocab}"),
+    );
+    if !std::path::Path::new(&model).exists() || !std::path::Path::new(&vocab).exists() {
+        models::absent(&format!("the {pair} model"));
+        return None;
+    }
+    Some(Engine::load(&model, &vocab, &vocab).expect("engine loads"))
+}
+
+fn en_fr() -> Option<Translation> {
+    load("enfr", "model.enfr.intgemm.alphas.bin", "vocab.enfr.spm").map(Translation::Direct)
+}
+
+fn fr_ru() -> Option<Translation> {
+    Some(Translation::Pivot {
+        pivot: "en".to_string(),
+        first: load("fren", "model.fren.intgemm.alphas.bin", "vocab.fren.spm")?,
+        second: load("enru", "model.enru.intgemm.alphas.bin", "vocab.enru.spm")?,
+    })
+}
+
+/// The text of an HTML fragment, tags dropped, entities read.
+fn text_of(html: &str) -> String {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn one(translation: &Translation, fragment: &str) -> String {
+    translate_fragments(translation, &[fragment]).remove(0)
+}
+
+#[test]
+fn plain_text_is_the_engine_translation() {
+    let Some(translation) = en_fr() else { return };
+    let text = "The weather is nice today. It only takes a minute.";
+    assert_eq!(one(&translation, text), translation.translate_long(text));
+}
+
+#[test]
+fn a_link_inside_a_sentence_keeps_its_place_and_attributes() {
+    let Some(translation) = en_fr() else { return };
+    let out = one(
+        &translation,
+        r#"Please read <a href="/terms" class="link">our terms of service</a> before you sign up."#,
+    );
+    assert_eq!(
+        text_of(&out),
+        translation.translate_long("Please read our terms of service before you sign up.")
+    );
+    let open = out
+        .find(r#"<a href="/terms" class="link">"#)
+        .expect("the link is kept");
+    let close = out.find("</a>").expect("the link is closed");
+    let linked = &out[open..close];
+    assert!(linked.contains("conditions"), "{out}");
+    assert!(!out[close..].contains("conditions"), "{out}");
+}
+
+#[test]
+fn nested_elements_stay_nested() {
+    let Some(translation) = en_fr() else { return };
+    let out = one(
+        &translation,
+        "Delivery is <strong>free <em>for everyone</em></strong> today.",
+    );
+    let strong = out.find("<strong>").expect("strong");
+    let em = out.find("<em>").expect("em");
+    let em_end = out.find("</em>").expect("em closed");
+    let strong_end = out.find("</strong>").expect("strong closed");
+    assert!(strong < em && em < em_end && em_end < strong_end, "{out}");
+    assert_eq!(
+        text_of(&out),
+        translation.translate_long("Delivery is free for everyone today.")
+    );
+}
+
+#[test]
+fn code_and_words_not_to_translate_are_kept() {
+    let Some(translation) = en_fr() else { return };
+    let out = one(
+        &translation,
+        r#"Run <code>npm install lingojet</code> to start the <span class="notranslate">Lingojet</span> engine."#,
+    );
+    assert!(out.contains("<code>npm install lingojet</code>"), "{out}");
+    assert!(
+        out.contains(r#"<span class="notranslate">Lingojet</span>"#),
+        "{out}"
+    );
+    assert_eq!(out.matches("npm install").count(), 1, "{out}");
+    assert_eq!(out.matches("Lingojet").count(), 1, "{out}");
+}
+
+#[test]
+fn a_page_keeps_what_is_not_text_and_translates_attributes() {
+    let Some(translation) = en_fr() else { return };
+    let html = r#"<!doctype html><html lang="en"><head><title>Our pricing</title>
+<meta name="description" content="Simple plans for every team."><script>var x = "hello";</script></head>
+<body><h1>Welcome</h1><pre>do not translate me</pre><p translate="no">Keep this</p>
+<img src="cat.png" alt="A happy cat"><input type="submit" value="Send message">
+<style>p { color: red }</style></body></html>"#;
+    let out = translate_page(&translation, html, "fr").expect("translated");
+    assert!(out.contains(r#"<html lang="fr">"#), "{out}");
+    assert!(out.contains(r#"var x = "hello";"#), "{out}");
+    assert!(out.contains("<pre>do not translate me</pre>"), "{out}");
+    assert!(out.contains(r#"<p translate="no">Keep this</p>"#), "{out}");
+    assert!(out.contains("p { color: red }"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "<title>{}</title>",
+            translation.translate_long("Our pricing")
+        )),
+        "{out}"
+    );
+    assert!(out.contains(&format!(
+        r#"content="{}""#,
+        translation.translate_long("Simple plans for every team.")
+    )));
+    assert!(
+        out.contains(&format!(
+            r#"alt="{}""#,
+            translation.translate_long("A happy cat")
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            r#"value="{}""#,
+            translation.translate_long("Send message")
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "<h1>{}</h1>",
+            translation.translate_long("Welcome")
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_page_needs_every_unit_translated() {
+    let page = Page::parse("<p>Hello <b>world</b>.</p><img alt=\"A cat\">");
+    assert_eq!(
+        page.units(),
+        vec!["Hello <b>world</b>.".to_string(), "A cat".to_string()]
+    );
+    let partial: HashMap<String, String> = HashMap::from([(
+        "Hello <b>world</b>.".to_string(),
+        "Bonjour <b>le monde</b>.".to_string(),
+    )]);
+    assert!(page.translate(&partial, "fr").is_err());
+}
+
+#[test]
+fn a_pivot_carries_the_markup_through_both_models() {
+    let Some(translation) = fr_ru() else { return };
+    let out = one(
+        &translation,
+        r#"Lisez <a href="/cgv">nos conditions générales</a> avant de commander."#,
+    );
+    assert!(
+        out.contains(r#"<a href="/cgv">"#) && out.contains("</a>"),
+        "{out}"
+    );
+    assert_eq!(
+        text_of(&out),
+        translation.translate_long("Lisez nos conditions générales avant de commander.")
+    );
+}
+
+#[test]
+fn rare_characters_come_out_whole() {
+    let Some(translation) = en_fr() else { return };
+    let out = one(&translation, "It only takes a <b>minute</b>.");
+    assert!(!out.contains("<0x"), "{out}");
+    assert!(out.starts_with("Ça"), "{out}");
+}
