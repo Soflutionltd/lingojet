@@ -30,29 +30,29 @@ use dom_query::{Document, NodeRef};
 use crate::engine::{Engine, Translation};
 
 /// Elements whose content is never translated, nor looked into.
-const SKIPPED: &[&str] = &["script", "style", "template", "pre", "textarea", "head"];
+pub(crate) const SKIPPED: &[&str] = &["script", "style", "template", "pre", "textarea", "head"];
 
 /// Elements kept whole inside a run: their content is not translated.
-const ATOMIC: &[&str] = &[
+pub(crate) const ATOMIC: &[&str] = &[
     "code", "kbd", "samp", "var", "img", "picture", "svg", "math", "canvas", "video", "audio",
     "iframe", "object", "embed", "input", "select", "wbr", "ruby", "meter", "progress",
 ];
 
 /// Atomic elements whose text the model still reads, for the sentence to make
 /// sense ("Run `npm install` now"), before the element goes back unchanged.
-const READ_ALOUD: &[&str] = &["code", "kbd", "samp", "var"];
+pub(crate) const READ_ALOUD: &[&str] = &["code", "kbd", "samp", "var"];
 
 /// Elements that sit inside a line of text.
-const INLINE: &[&str] = &[
+pub(crate) const INLINE: &[&str] = &[
     "a", "abbr", "b", "bdi", "bdo", "cite", "data", "del", "dfn", "em", "font", "i", "ins",
     "label", "mark", "q", "s", "small", "span", "strong", "sub", "sup", "time", "u",
 ];
 
 /// Attributes translated wherever they appear.
-const TEXT_ATTRIBUTES: &[&str] = &["title", "alt", "placeholder", "aria-label"];
+pub(crate) const TEXT_ATTRIBUTES: &[&str] = &["title", "alt", "placeholder", "aria-label"];
 
 /// `<meta name=...>` and `<meta property=...>` whose `content` is translated.
-const TEXT_METAS: &[&str] = &[
+pub(crate) const TEXT_METAS: &[&str] = &[
     "description",
     "og:title",
     "og:description",
@@ -61,7 +61,7 @@ const TEXT_METAS: &[&str] = &[
 ];
 
 /// Languages written right to left.
-const RIGHT_TO_LEFT: &[&str] = &["ar", "fa", "he", "ur", "ps", "sd", "yi", "dv", "ckb"];
+pub(crate) const RIGHT_TO_LEFT: &[&str] = &["ar", "fa", "he", "ur", "ps", "sd", "yi", "dv", "ckb"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -1353,26 +1353,34 @@ pub fn translate_fragments(translation: &Translation, fragments: &[&str]) -> Vec
         .unwrap_or(1)
         .min(aligned_jobs.len().max(1));
     let chunk = aligned_jobs.len().div_ceil(workers).max(1);
-    let aligned_done: Vec<Option<Projection>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = aligned_jobs
-            .chunks(chunk)
-            .map(|jobs| {
-                scope.spawn(move || {
-                    jobs.iter()
-                        .map(|job| project_translation(translation, job))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
+    // One worker (a single core, or WebAssembly without threads): no thread.
+    let aligned_done: Vec<Option<Projection>> = if workers <= 1 {
+        aligned_jobs
+            .iter()
+            .map(|job| project_translation(translation, job))
             .collect()
-    });
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = aligned_jobs
+                .chunks(chunk)
+                .map(|jobs| {
+                    scope.spawn(move || {
+                        jobs.iter()
+                            .map(|job| project_translation(translation, job))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
+    };
 
     prepared
         .iter()
