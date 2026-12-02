@@ -6,8 +6,8 @@
 //   <script type="module" src=".../lingojet/src/page.js" data-lingojet data-from="fr"></script>
 // data-from: the page's language (default: <html lang>); data-to: the
 // language to translate into (default: the visitor's); data-auto: translate
-// without asking; data-files: where the model files are served (a mirror of
-// Mozilla's server, which refuses Chrome); data-records: the model list.
+// without asking; data-records and data-files: the model list and the files,
+// if not Lingojet's mirror (a copy of your own).
 //
 // From code: import { translatePage } from 'lingojet/page';
 

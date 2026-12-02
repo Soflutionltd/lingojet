@@ -13,13 +13,15 @@ import init, {
 	decompress,
 	htmlRules,
 	kernel,
-	modelPlan,
-	remoteRecordsUrl
+	modelPlan
 } from '../wasm/lingojet.js';
 
 const CACHE = 'lingojet-models-v1';
-// Where Mozilla serves the model files. Its server refuses Chrome (HTTP 406),
-// so a site serves them from a mirror of its own: `filesUrl`.
+// The models are Mozilla's, served from Lingojet's own mirror
+// (github.com/Soflutionltd/lingojet-models): Mozilla's file server refuses
+// Chrome (HTTP 406). A site may serve its own copy: recordsUrl and filesUrl.
+const MIRROR = 'https://lingojet-models.soflution.com';
+// The file root the model list names; replaced by the mirror's.
 const MOZILLA_FILES = 'https://firefox-settings-attachments.cdn.mozilla.net';
 const ready = init();
 /** @type {Translator | null} */
@@ -86,12 +88,10 @@ async function file(spec, progress) {
 
 async function load(message) {
 	await ready;
-	const plan = JSON.parse(modelPlan(await records(message.recordsUrl ?? remoteRecordsUrl()), message.from, message.to));
-	if (message.filesUrl) {
-		const mirror = String(message.filesUrl).replace(/\/+$/, '');
-		for (const leg of plan.legs) {
-			for (const spec of [leg.model, leg.srcVocab, leg.trgVocab]) spec.url = spec.url.replace(MOZILLA_FILES, mirror);
-		}
+	const plan = JSON.parse(modelPlan(await records(message.recordsUrl ?? `${MIRROR}/records.json`), message.from, message.to));
+	const mirror = String(message.filesUrl ?? MIRROR).replace(/\/+$/, '');
+	for (const leg of plan.legs) {
+		for (const spec of [leg.model, leg.srcVocab, leg.trgVocab]) spec.url = spec.url.replace(MOZILLA_FILES, mirror);
 	}
 	const progress = (file, loaded, total) => postMessage({ type: 'progress', file, loaded, total });
 	const legs = [];

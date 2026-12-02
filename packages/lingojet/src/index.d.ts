@@ -13,11 +13,14 @@ export interface TranslatorOptions {
 	to: string;
 	/** Hears the download of the models (once per browser; cached after). */
 	onProgress?: (progress: Progress) => void;
-	/** Mozilla's model list, if not the default (a mirror). */
+	/**
+	 * The model list, if not Lingojet's mirror
+	 * (https://lingojet-models.soflution.com/records.json).
+	 */
 	recordsUrl?: string;
 	/**
-	 * Where the model files are served, instead of Mozilla's server (which
-	 * refuses Chrome): a mirror with the same paths.
+	 * Where the model files are served, if not Lingojet's mirror
+	 * (https://lingojet-models.soflution.com): a copy with the same paths.
 	 */
 	filesUrl?: string;
 	/** A worker running `lingojet/src/worker.js`, if you start it yourself. */
