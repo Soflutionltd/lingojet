@@ -159,6 +159,37 @@ jobs:
           npm install --no-save --no-package-lock vite@8
           node test.mjs "$GITHUB_WORKSPACE/target/release/lingojet"
 
+  wasm-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: The wasm-bindgen command of the crate's version
+        run: |
+          version=$(cargo metadata --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "wasm-bindgen"))')
+          cargo install wasm-bindgen-cli --version "$version" --locked
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: Build the package
+        run: packages/lingojet/build.sh
+      - name: Identical to the native engine
+        run: |
+          cargo run --release --example translate_lines -- models/enfr < packages/lingojet/test/texts.txt > native.txt
+          node packages/lingojet/test/parity.mjs models/enfr packages/lingojet/test/texts.txt native.txt
+
   checks:
     runs-on: ubuntu-latest
     steps:
