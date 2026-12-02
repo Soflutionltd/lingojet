@@ -3,3 +3,4 @@
 *.spm
 !tests/fixtures/**
 /models
+node_modules/

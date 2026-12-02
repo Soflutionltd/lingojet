@@ -1,0 +1,26 @@
+{
+	"name": "vite-plugin-lingojet",
+	"version": "0.1.0",
+	"description": "Translate a Vite or SvelteKit site into other languages at build time, on your machine, with Lingojet.",
+	"type": "module",
+	"exports": {
+		".": {
+			"types": "./index.d.ts",
+			"default": "./index.js"
+		}
+	},
+	"files": ["index.js", "index.d.ts", "README.md"],
+	"license": "MPL-2.0",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Soflutionltd/lingojet.git",
+		"directory": "packages/vite-plugin-lingojet"
+	},
+	"keywords": ["vite-plugin", "sveltekit", "i18n", "translation", "machine-translation"],
+	"peerDependencies": {
+		"vite": ">=5"
+	},
+	"engines": {
+		"node": ">=18"
+	}
+}
