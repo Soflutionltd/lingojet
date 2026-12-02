@@ -448,6 +448,16 @@ impl Page {
         head.append_html(links);
     }
 
+    /// Change the code of the inline scripts (those without `src`):
+    /// `rewrite(code)` returns the new code, or `None` to leave it.
+    pub fn rewrite_inline_scripts(&self, rewrite: &dyn Fn(&str) -> Option<String>) {
+        for script in self.doc.select("script:not([src])").nodes() {
+            if let Some(code) = rewrite(&script.text()) {
+                script.set_text(code);
+            }
+        }
+    }
+
     /// Set an attribute on `<body>` (`data-sveltekit-reload`, say).
     pub fn set_body_attribute(&self, name: &str, value: &str) {
         for body in self.doc.select("body").nodes() {

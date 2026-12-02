@@ -318,6 +318,39 @@ fn rewrite_url(
     Some(format!("{}{target}{rest}", "../".repeat(depth + 1)))
 }
 
+/// `code` with each string literal that is a relative path (`"./x"`,
+/// `'../x'`) changed by `rewrite`; `None` when none changes.
+fn rewrite_relative_strings(
+    code: &str,
+    rewrite: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut out = String::with_capacity(code.len());
+    let mut changed = false;
+    let mut rest = code;
+    while let Some(open) = rest.find(['"', '\'']) {
+        let quote = &rest[open..=open];
+        let after = &rest[open + 1..];
+        out.push_str(&rest[..=open]);
+        let Some(close) = after.find(quote) else {
+            rest = after;
+            break;
+        };
+        let literal = &after[..close];
+        let relative = literal.starts_with("./") || literal.starts_with("../");
+        match rewrite(literal).filter(|_| relative && !literal.contains('\\')) {
+            Some(new) => {
+                out.push_str(&new);
+                changed = true;
+            }
+            None => out.push_str(literal),
+        }
+        out.push_str(quote);
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
 /// The address of `page` in `lang` (`None`: the original).
 fn page_url(site: &str, base: &str, lang: Option<&str>, page: &str) -> String {
     let path = page.strip_suffix("index.html").unwrap_or(page);
@@ -474,6 +507,12 @@ pub fn translate_site(
             }
             if svelte_kit(html) {
                 page.set_body_attribute("data-sveltekit-reload", "");
+                // SvelteKit's start-up script imports its files by relative path.
+                page.rewrite_inline_scripts(&|code| {
+                    rewrite_relative_strings(code, &|path| {
+                        rewrite_url(path, false, page_path, lang, &base, &page_set)
+                    })
+                });
             }
             write_file(&options.dir.join(lang).join(page_path), &page.html())?;
         }
@@ -557,6 +596,21 @@ mod tests {
             rewrite_url("/other/about", true, "index.html", "de", &base, &pages),
             None
         );
+    }
+
+    #[test]
+    fn the_paths_of_a_start_up_script_follow_the_copy() {
+        let pages = set(&["index.html", "blog/a.html"]);
+        let code = r#"base: new URL(".", location).pathname, import("./_app/start.js"); import('../_app/app.js'); x = "./not/closed"#;
+        let out = rewrite_relative_strings(code, &|path| {
+            rewrite_url(path, false, "blog/a.html", "fr", "/", &pages)
+        })
+        .expect("changed");
+        assert_eq!(
+            out,
+            r#"base: new URL(".", location).pathname, import("../../blog/_app/start.js"); import('../../_app/app.js'); x = "./not/closed"#
+        );
+        assert_eq!(rewrite_relative_strings("var a = 1;", &|_| None), None);
     }
 
     #[test]
