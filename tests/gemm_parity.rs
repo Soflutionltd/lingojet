@@ -181,6 +181,9 @@ fn matches_scalar_across_shapes() {
         check(1, 384, 7, 6),     // tiny N, not a multiple of 8 → padding path
         check(3, 384, 251, 7),   // N not a multiple of 8, batched
         check(6, 16, 40, 8),     // minimal k (16): i8mm/SSE only
+        check(0, 384, 64, 9),    // no rows at all
+        check(7, 2048, 24, 10),  // the widest inner dim; 7 rows = 3 + 3 + 1
+        check(5, 64, 33, 11),    // 5 rows = 3 + 2, N not a multiple of 8
     ];
 
     if require_simd() {
@@ -258,7 +261,9 @@ fn backend_saturates(name: &str) -> bool {
 // only reported, not required to match.
 wasm_test! {
 fn full_range_matches_only_on_exact_backends() {
-    let (m, k, n) = (1, 384, 32000); // vocab-scale output projection: saturation is easy to hit
+    // Vocab-scale output projection, where saturation is easy to hit, with
+    // enough rows to go through every row block of the ARM kernels (3 + 1).
+    let (m, k, n) = (4, 384, 32000);
     let mut r = Lcg(0xF017);
     let a: Vec<u8> = (0..m * k).map(|_| r.byte()).collect();
     let b: Vec<i8> = (0..n * k).map(|_| r.signed()).collect(); // full [-128,127], unbounded
