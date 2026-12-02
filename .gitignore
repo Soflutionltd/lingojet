@@ -9,3 +9,9 @@ node_modules/
 /bindings/apple/LingojetFFI.xcframework/
 /.build/
 /.swiftpm/
+/bindings/android/.gradle/
+/bindings/android/build/
+/bindings/android/lingojet/build/
+/bindings/android/lingojet/src/main/jniLibs/
+/bindings/android/local.properties
+/bindings/android/.kotlin/

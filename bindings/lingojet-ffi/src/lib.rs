@@ -16,16 +16,18 @@ use lingojet::fetch::NetworkFetch;
 uniffi::setup_scaffolding!();
 
 /// What went wrong: a model that could not be downloaded or loaded, a
-/// language pair no model covers, a folder that could not be written.
+/// language pair no model covers, a folder that could not be written. The
+/// message says which (`localizedDescription` in Swift, `message` in Kotlin).
 #[derive(Debug, uniffi::Error)]
+#[uniffi(flat_error)]
 pub enum LingojetError {
-    Failed { message: String },
+    Failed(String),
 }
 
 impl fmt::Display for LingojetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LingojetError::Failed { message } => formatter.write_str(message),
+            LingojetError::Failed(message) => formatter.write_str(message),
         }
     }
 }
@@ -34,7 +36,7 @@ impl std::error::Error for LingojetError {}
 
 impl From<String> for LingojetError {
     fn from(message: String) -> LingojetError {
-        LingojetError::Failed { message }
+        LingojetError::Failed(message)
     }
 }
 

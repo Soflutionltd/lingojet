@@ -903,15 +903,16 @@ public func FfiConverterTypeCachedModel_lift(_ buf: RustBuffer) throws -> Cached
 
 /**
  * What went wrong: a model that could not be downloaded or loaded, a
- * language pair no model covers, a folder that could not be written.
+ * language pair no model covers, a folder that could not be written. The
+ * message says which (`localizedDescription` in Swift, `message` in Kotlin).
  */
 public 
 enum LingojetError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
-    case Failed(message: String
-    )
+    case Failed(message: String)
+    
 
     
 
@@ -943,9 +944,10 @@ public struct FfiConverterTypeLingojetError: FfiConverterRustBuffer {
         
         case 1: return .Failed(
             message: try FfiConverterString.read(from: &buf)
-            )
+        )
+        
 
-         default: throw UniffiInternalError.unexpectedEnumCase
+        default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
@@ -955,11 +957,10 @@ public struct FfiConverterTypeLingojetError: FfiConverterRustBuffer {
         
 
         
-        
-        case let .Failed(message):
+        case .Failed(_ /* message is ignored*/):
             writeInt(&buf, Int32(1))
-            FfiConverterString.write(message, into: &buf)
-            
+
+        
         }
     }
 }
