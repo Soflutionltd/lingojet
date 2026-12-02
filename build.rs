@@ -77,7 +77,8 @@ fn main() {
     }
 
     // When required, falling back to scalar is a build failure, not a warning.
-    let require_simd = std::env::var_os("LINGOJET_REQUIRE_SIMD").is_some();
+    let require_simd =
+        std::env::var_os("LINGOJET_REQUIRE_SIMD").is_some_and(|value| !value.is_empty());
     let bail = |reason: String| {
         if require_simd {
             panic!("lingojet: LINGOJET_REQUIRE_SIMD is set but {reason}");
@@ -144,9 +145,27 @@ fn main() {
         }
     }
 
+    // The kernels are built with GCC/Clang-style flags (-mavx2, -march=...).
+    // Microsoft's cl.exe has no equivalent for most of them, so on an MSVC
+    // target the kernels are built with clang-cl (the LLVM component of Visual
+    // Studio) when it is installed, and left out otherwise.
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let clang_cl = msvc
+        && std::process::Command::new("clang-cl")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+    if msvc && !clang_cl && !cc::Build::new().get_compiler().is_like_clang() {
+        bail("the SIMD kernels need clang-cl on MSVC targets (install the LLVM tools of Visual Studio)".into());
+        return;
+    }
+
     let mut built = 0;
     for (name, define, flags) in kernels {
         let mut build = cc::Build::new();
+        if clang_cl {
+            build.compiler("clang-cl");
+        }
         build
             .cpp(true)
             .std("c++17")
@@ -159,11 +178,20 @@ fn main() {
         // Clang targets the platform's default CPU on top of -march (an Apple M1
         // for macOS), which would let a variant use instructions beyond its own
         // set: start it from the generic CPU instead.
-        if arch == "aarch64" && build.get_compiler().is_like_clang() {
-            build.flag("-mcpu=generic");
+        let compiler = build.get_compiler();
+        // clang-cl takes Clang's own options behind /clang:.
+        let flag_for = |flag: &str| {
+            if compiler.is_like_msvc() {
+                format!("/clang:{flag}")
+            } else {
+                flag.to_owned()
+            }
+        };
+        if arch == "aarch64" && compiler.is_like_clang() {
+            build.flag(flag_for("-mcpu=generic"));
         }
         for flag in *flags {
-            build.flag(flag);
+            build.flag(flag_for(flag));
         }
         if threads {
             build.define("LINGOJET_GEMM_THREADS", None);
