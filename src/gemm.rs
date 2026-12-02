@@ -57,10 +57,33 @@ mod imp {
     /// is live rather than trusting it didn't silently fall back to scalar — the
     /// scalar stub below reports "scalar" instead.
     pub fn backend() -> &'static str {
+        if !cpu_runs_kernel() {
+            return "scalar";
+        }
         // SAFETY: the shim returns a pointer to a static, NUL-terminated string
         // (xsimd's `Arch::name()`), valid for the whole program.
         let name = unsafe { std::ffi::CStr::from_ptr(gemmology_backend_name()) };
         name.to_str().unwrap_or("unknown")
+    }
+
+    /// Whether this CPU has the instructions the shim was compiled for. The
+    /// kernel is built for i8mm on aarch64 (Apple M2 and later, A15 and later,
+    /// recent Android) and AVX2 on x86_64; an Apple M1, an older phone or an
+    /// older PC lacks them and would stop on an illegal instruction, so they
+    /// get the scalar kernel instead. The check is made once and cached by std.
+    pub fn cpu_runs_kernel() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            std::arch::is_aarch64_feature_detected!("i8mm")
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            false
+        }
     }
 
     /// A weight matrix prepared once into gemmology's register-blocked int8 layout.
@@ -85,6 +108,9 @@ mod imp {
         /// If `b_transposed.len() != n * k`.
         pub fn new(b_transposed: &[i8], n: usize, k: usize) -> Option<PreparedB> {
             assert_eq!(b_transposed.len(), n * k, "B length must be n * k");
+            if !cpu_runs_kernel() {
+                return None;
+            }
             // SAFETY: pointer/len are consistent with (n, k); the shim only reads
             // n*k bytes and copies them into its own buffer.
             let handle = unsafe { gemmology_prepare_b(b_transposed.as_ptr(), n, k) };
