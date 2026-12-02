@@ -12,6 +12,7 @@ turned into an error. Exits non-zero when anything fails.
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -32,13 +33,15 @@ def run(command, **kwargs):
 def native_static_libs() -> list[str]:
     """The system libraries the static library needs, as rustc reports them."""
     result = run(
-        ["cargo", "rustc", "--release", "--features", FEATURES, "--lib",
+        ["cargo", "--color", "never", "rustc", "--release", "--features", FEATURES, "--lib",
          "--crate-type", "staticlib", "--", "--print", "native-static-libs"],
         capture_output=True, text=True,
     )
     for line in result.stderr.splitlines():
         if "native-static-libs:" in line:
-            libraries = line.split("native-static-libs:", 1)[1].split()
+            # Without the terminal colours CI may force on cargo.
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            libraries = plain.split("native-static-libs:", 1)[1].split()
             # The compiler driver links libSystem on macOS already.
             return [library for library in libraries if library != "-lSystem"]
     raise SystemExit("rustc did not print the native static libraries")

@@ -47,6 +47,9 @@ jobs:
         if: runner.os == 'Windows'
         with:
           arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: Use MSVC's link.exe, not Git's /usr/bin/link
+        if: runner.os == 'Windows'
+        run: rm -f /usr/bin/link.exe /usr/bin/link
       - uses: Swatinem/rust-cache@v2
       - uses: actions/cache@v4
         with:
