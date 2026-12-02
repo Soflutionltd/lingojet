@@ -177,7 +177,7 @@ wasm-bindgen-test = "0.3"
 
 [[bin]]
 name = "lingojet"
-path = "src/bin/lingojet.rs"
+path = "src/bin/lingojet/main.rs"
 required-features = ["cli"]
 
 [[example]]

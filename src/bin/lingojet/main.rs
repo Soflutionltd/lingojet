@@ -11,10 +11,14 @@ use lingojet::fetch::NetworkFetch;
 use lingojet::loader::load_translation;
 use lingojet::site::{translate_site, Remote, SiteOptions};
 
+mod text;
+
 const USAGE: &str = "\
-Translate a website into other languages, on this machine.
+Translate websites and text into other languages, on this machine.
 
 Usage:
+  lingojet translate --from <lang> --to <lang> [text...]   (lingojet translate --help)
+  lingojet models list|available|add|remove                (lingojet models --help)
   lingojet site <dir> --from <lang> --to <lang,lang,...> [options]
   lingojet site <url> --from <lang> --to <lang,lang,...> --out <dir> [options]
 
@@ -251,7 +255,7 @@ fn read_live_site(args: &Args, origin: &str) -> Result<(Remote, PathBuf), String
     ))
 }
 
-fn with_threads(translation: Translation, threads: usize) -> Translation {
+pub(crate) fn with_threads(translation: Translation, threads: usize) -> Translation {
     match translation {
         Translation::Direct(engine) => Translation::Direct(engine.with_threads(threads)),
         Translation::Pivot {
@@ -268,6 +272,31 @@ fn with_threads(translation: Translation, threads: usize) -> Translation {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = args.first().map(String::as_str);
+    if let Some((run, usage)) = match command {
+        Some("translate") => Some((
+            text::translate as fn(&[String]) -> Result<(), String>,
+            text::TRANSLATE_USAGE,
+        )),
+        Some("models") => Some((
+            text::models as fn(&[String]) -> Result<(), String>,
+            text::MODELS_USAGE,
+        )),
+        _ => None,
+    } {
+        let rest = &args[1..];
+        if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
+            println!("{usage}");
+            return ExitCode::SUCCESS;
+        }
+        return match run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("lingojet: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.is_empty() || args.iter().any(|arg| arg == "-h" || arg == "--help") {
         println!("{USAGE}");
         return if args.is_empty() {
