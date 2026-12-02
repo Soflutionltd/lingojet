@@ -339,9 +339,17 @@ mod imp {
     // `gemmology_shim.cpp`), so it holds no shared mutable state. Concurrent calls
     // on the same `&PreparedB` from multiple threads therefore only perform
     // disjoint reads, which is sound. This lets an `Engine` be shared across worker
-    // threads (feature `threads`) without duplicating the packed weights. Not
-    // `Send`: ownership/drop should stay on the thread that created it.
+    // threads (feature `threads`) without duplicating the packed weights.
     unsafe impl Sync for PreparedB {}
+
+    // SAFETY: `handle` is an owned heap block (`std::aligned_alloc`, or
+    // `_aligned_malloc` on Windows) that no thread-local state refers to, and
+    // `free_b` releases it with the matching `free`, which any thread may call;
+    // the shim's byte counter is atomic. Moving a `PreparedB` to another thread,
+    // and dropping it there, is therefore sound: an `Engine` can be created on
+    // one thread and used or dropped on another (the Swift and Kotlin bindings
+    // need it).
+    unsafe impl Send for PreparedB {}
 }
 
 /// Pure-Rust wasm SIMD128 int8 kernel (`core::arch::wasm32`). A third `PreparedB`
