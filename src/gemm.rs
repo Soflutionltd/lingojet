@@ -8,9 +8,11 @@
 //!
 //! Three implementations behind one surface (`PreparedB::{new, matmul, read_row}`
 //! + `backend`), selected at compile time in this precedence:
-//! 1. **`gemmology_simd`** — the vendored gemmology SIMD kernel via FFI
-//!    (`src/gemmology_shim.cpp`), for native aarch64 (i8mm) / x86_64 (AVX2), when
-//!    `build.rs` could build the shim.
+//! 1. **`gemmology_simd`**: the vendored gemmology SIMD kernels via FFI
+//!    (`src/gemmology_shim.cpp`), compiled once per instruction set by `build.rs`
+//!    (aarch64: i8mm, dotprod, NEON; x86_64: AVX-512 VNNI, AVX-VNNI, AVX2,
+//!    SSSE3). The fastest one the CPU runs is picked at startup, so one binary
+//!    is fast on an Apple M1 or an old PC as on the latest chips.
 //! 2. **wasm SIMD128** — a pure-Rust kernel (`core::arch::wasm32`, `dot_i16x8_s`),
 //!    when the target is `wasm32` built with `+simd128` and gemmology is not live.
 //! 3. **scalar stub** — otherwise; [`PreparedB::new`] always returns `None`, so
@@ -19,106 +21,247 @@
 #[cfg(gemmology_simd)]
 mod imp {
     use std::os::raw::{c_char, c_void};
+    use std::sync::OnceLock;
 
-    extern "C" {
-        fn gemmology_prepare_b(b_transposed: *const i8, n: usize, k: usize) -> *mut c_void;
-        fn gemmology_free_b(handle: *mut c_void);
-        fn gemmology_multiply(
-            handle: *mut c_void,
-            a: *const u8,
-            m: usize,
-            unquant: f32,
-            bias: *const f32,
-            out: *mut f32,
-        );
-        fn gemmology_prepared_bytes() -> usize;
-        fn gemmology_read_row(handle: *const c_void, id: usize, out: *mut i8);
-        fn gemmology_backend_name() -> *const c_char;
-        fn gemmology_gemm_threads() -> usize;
+    /// One compiled variant of the shim (see `build.rs` and
+    /// `gemmology_shim.cpp`): its entry points and whether this CPU runs it.
+    pub(super) struct Kernel {
+        runs: fn() -> bool,
+        prepare_b: unsafe extern "C" fn(*const i8, usize, usize) -> *mut c_void,
+        free_b: unsafe extern "C" fn(*mut c_void),
+        multiply: unsafe extern "C" fn(*mut c_void, *const u8, usize, f32, *const f32, *mut f32),
+        prepared_bytes: unsafe extern "C" fn() -> usize,
+        read_row: unsafe extern "C" fn(*const c_void, usize, *mut i8),
+        backend_name: unsafe extern "C" fn() -> *const c_char,
+        gemm_threads: unsafe extern "C" fn() -> usize,
+    }
+
+    impl Kernel {
+        /// The kernel's name, read from the compiled shim itself ("i8mm+neon64",
+        /// "dotprod+neon64", "avx2", ...), so it cannot be faked from Rust.
+        fn name(&self) -> &'static str {
+            // SAFETY: the shim returns a pointer to a static, NUL-terminated
+            // string, valid for the whole program.
+            let name = unsafe { std::ffi::CStr::from_ptr((self.backend_name)()) };
+            name.to_str().unwrap_or("unknown")
+        }
+    }
+
+    /// Declares the entry points of the shim variant compiled with `suffix`.
+    macro_rules! kernel {
+        ($module:ident, $suffix:literal, $runs:expr) => {
+            mod $module {
+                use std::os::raw::{c_char, c_void};
+
+                extern "C" {
+                    #[link_name = concat!("gemmology_prepare_b_", $suffix)]
+                    fn prepare_b(b_transposed: *const i8, n: usize, k: usize) -> *mut c_void;
+                    #[link_name = concat!("gemmology_free_b_", $suffix)]
+                    fn free_b(handle: *mut c_void);
+                    #[link_name = concat!("gemmology_multiply_", $suffix)]
+                    fn multiply(
+                        handle: *mut c_void,
+                        a: *const u8,
+                        m: usize,
+                        unquant: f32,
+                        bias: *const f32,
+                        out: *mut f32,
+                    );
+                    #[link_name = concat!("gemmology_prepared_bytes_", $suffix)]
+                    fn prepared_bytes() -> usize;
+                    #[link_name = concat!("gemmology_read_row_", $suffix)]
+                    fn read_row(handle: *const c_void, id: usize, out: *mut i8);
+                    #[link_name = concat!("gemmology_backend_name_", $suffix)]
+                    fn backend_name() -> *const c_char;
+                    #[link_name = concat!("gemmology_gemm_threads_", $suffix)]
+                    fn gemm_threads() -> usize;
+                }
+
+                pub(in super::super) const KERNEL: super::Kernel = super::Kernel {
+                    runs: $runs,
+                    prepare_b,
+                    free_b,
+                    multiply,
+                    prepared_bytes,
+                    read_row,
+                    backend_name,
+                    gemm_threads,
+                };
+            }
+        };
+    }
+
+    // The instructions each kernel needs, checked once at runtime (std caches
+    // the CPU features). A kernel run without them would stop on an illegal
+    // instruction: an Apple M1 has dotprod but not i8mm, an old PC SSSE3 but not
+    // AVX2.
+    #[cfg(lingojet_kernel_i8mm)]
+    kernel!(i8mm, "i8mm", || std::arch::is_aarch64_feature_detected!(
+        "i8mm"
+    ));
+    #[cfg(lingojet_kernel_dotprod)]
+    kernel!(
+        dotprod,
+        "dotprod",
+        || std::arch::is_aarch64_feature_detected!("dotprod")
+    );
+    #[cfg(lingojet_kernel_neon)]
+    kernel!(neon, "neon", || std::arch::is_aarch64_feature_detected!(
+        "neon"
+    ));
+    #[cfg(lingojet_kernel_avx512vnni)]
+    kernel!(avx512vnni, "avx512vnni", || {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512cd")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vnni")
+    });
+    #[cfg(lingojet_kernel_avxvnni)]
+    kernel!(avxvnni, "avxvnni", || is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("avxvnni"));
+    #[cfg(lingojet_kernel_avx2)]
+    kernel!(avx2, "avx2", || is_x86_feature_detected!("avx2"));
+    #[cfg(lingojet_kernel_ssse3)]
+    kernel!(ssse3, "ssse3", || is_x86_feature_detected!("ssse3"));
+
+    /// The compiled kernels, fastest first.
+    const KERNELS: &[Kernel] = &[
+        #[cfg(lingojet_kernel_i8mm)]
+        i8mm::KERNEL,
+        #[cfg(lingojet_kernel_dotprod)]
+        dotprod::KERNEL,
+        #[cfg(lingojet_kernel_neon)]
+        neon::KERNEL,
+        #[cfg(lingojet_kernel_avx512vnni)]
+        avx512vnni::KERNEL,
+        #[cfg(lingojet_kernel_avxvnni)]
+        avxvnni::KERNEL,
+        #[cfg(lingojet_kernel_avx2)]
+        avx2::KERNEL,
+        #[cfg(lingojet_kernel_ssse3)]
+        ssse3::KERNEL,
+    ];
+
+    fn runnable() -> impl Iterator<Item = &'static Kernel> {
+        KERNELS.iter().filter(|kernel| (kernel.runs)())
+    }
+
+    /// The kernel every [`PreparedB::new`] uses: the fastest one this CPU runs,
+    /// or the one named by `LINGOJET_KERNEL` (a name from
+    /// [`available_kernels`], or `scalar`, to compare kernels on one machine).
+    /// `None` when the CPU runs none of them: the scalar kernel stands in.
+    ///
+    /// # Panics
+    /// If `LINGOJET_KERNEL` names a kernel this build or this CPU lacks.
+    fn selected() -> Option<&'static Kernel> {
+        static SELECTED: OnceLock<Option<&'static Kernel>> = OnceLock::new();
+        *SELECTED.get_or_init(|| match std::env::var("LINGOJET_KERNEL") {
+            Ok(wanted) if wanted == "scalar" => None,
+            Ok(wanted) => Some(by_name(&wanted).unwrap_or_else(|| {
+                panic!(
+                    "LINGOJET_KERNEL={wanted:?}, but this build and CPU run {:?}",
+                    available_kernels()
+                )
+            })),
+            Err(_) => runnable().next(),
+        })
+    }
+
+    fn by_name(name: &str) -> Option<&'static Kernel> {
+        runnable().find(|kernel| kernel.name() == name)
+    }
+
+    /// The names of the compiled kernels this CPU runs, fastest first.
+    pub fn available_kernels() -> Vec<&'static str> {
+        runnable().map(Kernel::name).collect()
     }
 
     /// Cores the intra-op GEMM pool will use (feature `gemm-threads` +
     /// `LINGOJET_GEMM_THREADS`): `1` = inert (sequential), `0` = feature not compiled.
     pub fn gemm_threads() -> usize {
         // SAFETY: reads a size from the shim; always valid.
-        unsafe { gemmology_gemm_threads() }
+        KERNELS
+            .first()
+            .map_or(0, |kernel| unsafe { (kernel.gemm_threads)() })
     }
 
-    /// Total retained bytes of prepared-B weight buffers — the persistent C++
+    /// Total retained bytes of prepared-B weight buffers: the persistent C++
     /// allocations gemmology holds, which dhat (Rust-heap only) cannot see. For
     /// memory accounting.
     pub fn prepared_bytes() -> usize {
-        // SAFETY: reads an atomic counter in the shim; always valid.
-        unsafe { gemmology_prepared_bytes() }
+        // SAFETY: reads an atomic counter in each shim; always valid.
+        KERNELS
+            .iter()
+            .map(|kernel| unsafe { (kernel.prepared_bytes)() })
+            .sum()
     }
 
-    /// The xsimd arch the SIMD kernel was compiled for ("i8mm+neon64", "avx2", …),
-    /// read from the compiled shim itself. Lets callers and CI prove which kernel
-    /// is live rather than trusting it didn't silently fall back to scalar — the
-    /// scalar stub below reports "scalar" instead.
+    /// The kernel the GEMMs run on ("i8mm+neon64", "dotprod+neon64", "avx2", ...),
+    /// read from the compiled shim itself, or "scalar" when the CPU runs none of
+    /// the compiled kernels. Lets callers and CI prove which kernel is live.
     pub fn backend() -> &'static str {
-        if !cpu_runs_kernel() {
-            return "scalar";
-        }
-        // SAFETY: the shim returns a pointer to a static, NUL-terminated string
-        // (xsimd's `Arch::name()`), valid for the whole program.
-        let name = unsafe { std::ffi::CStr::from_ptr(gemmology_backend_name()) };
-        name.to_str().unwrap_or("unknown")
-    }
-
-    /// Whether this CPU has the instructions the shim was compiled for. The
-    /// kernel is built for i8mm on aarch64 (Apple M2 and later, A15 and later,
-    /// recent Android) and AVX2 on x86_64; an Apple M1, an older phone or an
-    /// older PC lacks them and would stop on an illegal instruction, so they
-    /// get the scalar kernel instead. The check is made once and cached by std.
-    pub fn cpu_runs_kernel() -> bool {
-        #[cfg(target_arch = "aarch64")]
-        {
-            std::arch::is_aarch64_feature_detected!("i8mm")
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            is_x86_feature_detected!("avx2")
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            false
-        }
+        selected().map_or("scalar", Kernel::name)
     }
 
     /// A weight matrix prepared once into gemmology's register-blocked int8 layout.
     ///
-    /// Logically a transposed weight `[n, k]` (row-major, `w[col * k + kk]`) — the
+    /// Logically a transposed weight `[n, k]` (row-major, `w[col * k + kk]`), the
     /// same orientation [`crate::ops::intgemm_affine`] consumes. Owns aligned
-    /// native memory freed on drop. Holds a raw pointer, so it is neither `Send`
-    /// nor `Sync` (used single-threaded behind the engine's `&self`).
+    /// native memory freed on drop, by the kernel that prepared it.
     pub struct PreparedB {
         handle: *mut c_void,
+        kernel: &'static Kernel,
         n: usize,
         k: usize,
     }
 
     impl PreparedB {
-        /// Prepare a logical transposed int8 weight `[n, k]`. Returns `None` if
-        /// `k` is not a multiple of the int8 SIMD register width (16 on i8mm/NEON,
-        /// 32 on AVX2, 64 on AVX-512), in which case the caller uses the scalar
-        /// kernel.
+        /// Prepare a logical transposed int8 weight `[n, k]` for the selected
+        /// kernel ([`backend`]). Returns `None` if the CPU runs no compiled kernel,
+        /// or if `k` is not a multiple of the kernel's int8 register width (16 on
+        /// ARM and SSSE3, 32 on AVX2, 64 on AVX-512): the caller then uses the
+        /// scalar kernel.
         ///
         /// # Panics
         /// If `b_transposed.len() != n * k`.
         pub fn new(b_transposed: &[i8], n: usize, k: usize) -> Option<PreparedB> {
             assert_eq!(b_transposed.len(), n * k, "B length must be n * k");
-            if !cpu_runs_kernel() {
-                return None;
-            }
+            Self::prepare(selected()?, b_transposed, n, k)
+        }
+
+        /// Like [`PreparedB::new`], on the kernel named `kernel` (one of
+        /// [`available_kernels`]) instead of the selected one. `None` if this
+        /// build or CPU lacks it. For tests and benchmarks comparing kernels.
+        ///
+        /// # Panics
+        /// If `b_transposed.len() != n * k`.
+        pub fn new_on(kernel: &str, b_transposed: &[i8], n: usize, k: usize) -> Option<PreparedB> {
+            assert_eq!(b_transposed.len(), n * k, "B length must be n * k");
+            Self::prepare(by_name(kernel)?, b_transposed, n, k)
+        }
+
+        fn prepare(
+            kernel: &'static Kernel,
+            b_transposed: &[i8],
+            n: usize,
+            k: usize,
+        ) -> Option<PreparedB> {
             // SAFETY: pointer/len are consistent with (n, k); the shim only reads
-            // n*k bytes and copies them into its own buffer.
-            let handle = unsafe { gemmology_prepare_b(b_transposed.as_ptr(), n, k) };
-            if handle.is_null() {
-                None
-            } else {
-                Some(PreparedB { handle, n, k })
-            }
+            // n*k bytes and copies them into its own buffer. The CPU runs `kernel`
+            // (both callers only hand out runnable kernels).
+            let handle = unsafe { (kernel.prepare_b)(b_transposed.as_ptr(), n, k) };
+            (!handle.is_null()).then_some(PreparedB {
+                handle,
+                kernel,
+                n,
+                k,
+            })
+        }
+
+        /// The name of the kernel this weight was prepared for.
+        pub fn kernel(&self) -> &'static str {
+            self.kernel.name()
         }
 
         /// `out[m, n] = unquant * (A[m,k] · W[k,n]) + bias[n]`, where `a` is the
@@ -134,9 +277,7 @@ mod imp {
         }
 
         /// [`matmul`] into a caller-owned buffer (resized to `[m, n]`), reused
-        /// across calls to avoid a fresh allocation per GEMM. The shim's own
-        /// A/bias/output scratch is likewise persistent, so a steady-state call
-        /// allocates nothing.
+        /// across calls to avoid a fresh allocation per GEMM.
         ///
         /// # Panics
         /// If `a.len() != m * k` or `bias.len() != n`.
@@ -155,7 +296,7 @@ mod imp {
             // SAFETY: buffers match the shim's expected dimensions; `out` is sized
             // m*n and fully written. The shim mutates only its own C++ scratch.
             unsafe {
-                gemmology_multiply(
+                (self.kernel.multiply)(
                     self.handle,
                     a.as_ptr(),
                     m,
@@ -178,20 +319,21 @@ mod imp {
             assert!(id < self.n, "row id {id} out of range (n = {})", self.n);
             // SAFETY: id < n and out has length k; the shim writes exactly k bytes
             // into out and only reads its own packed buffer.
-            unsafe { gemmology_read_row(self.handle, id, out.as_mut_ptr()) };
+            unsafe { (self.kernel.read_row)(self.handle, id, out.as_mut_ptr()) };
         }
     }
 
     impl Drop for PreparedB {
         fn drop(&mut self) {
-            // SAFETY: `handle` came from gemmology_prepare_b and is freed exactly once.
-            unsafe { gemmology_free_b(self.handle) };
+            // SAFETY: `handle` came from this kernel's prepare_b and is freed
+            // exactly once, by the same kernel.
+            unsafe { (self.kernel.free_b)(self.handle) };
         }
     }
 
     // SAFETY: the packed weight buffer behind `handle` is written once by
-    // `gemmology_prepare_b` and is thereafter read-only — `matmul`/`read_row` only
-    // read it, and the shim allocates its A/bias/output scratch per call (see
+    // prepare_b and is thereafter read-only: `matmul`/`read_row` only read it,
+    // and the shim allocates its A/bias/output scratch per call (see
     // `gemmology_shim.cpp`), so it holds no shared mutable state. Concurrent calls
     // on the same `&PreparedB` from multiple threads therefore only perform
     // disjoint reads, which is sound. This lets an `Engine` be shared across worker
@@ -229,6 +371,30 @@ mod imp {
     /// Always 1 — single-threaded; wasm threads are out of scope (notes/12).
     pub fn gemm_threads() -> usize {
         1
+    }
+
+    /// The one kernel of this build.
+    pub fn available_kernels() -> Vec<&'static str> {
+        vec![backend()]
+    }
+
+    impl PreparedB {
+        /// [`PreparedB::new`] when `kernel` names this build's one kernel.
+        ///
+        /// # Panics
+        /// If `b_transposed.len() != n * k`.
+        pub fn new_on(kernel: &str, b_transposed: &[i8], n: usize, k: usize) -> Option<PreparedB> {
+            if kernel == backend() {
+                PreparedB::new(b_transposed, n, k)
+            } else {
+                None
+            }
+        }
+
+        /// The name of the kernel this weight was prepared for.
+        pub fn kernel(&self) -> &'static str {
+            backend()
+        }
     }
 
     /// Number of int8 lanes in a 128-bit register — the block width we pack `B` in
@@ -401,6 +567,11 @@ mod imp {
         0
     }
 
+    /// None: no SIMD kernel was compiled.
+    pub fn available_kernels() -> Vec<&'static str> {
+        Vec::new()
+    }
+
     /// Stub mirror of the SIMD [`PreparedB`]; never constructed.
     pub struct PreparedB {
         _never: (),
@@ -411,6 +582,16 @@ mod imp {
         pub fn new(b_transposed: &[i8], n: usize, k: usize) -> Option<PreparedB> {
             debug_assert_eq!(b_transposed.len(), n * k, "B length must be n * k");
             None
+        }
+
+        /// Always `None` on a scalar build: there is no kernel to name.
+        pub fn new_on(_kernel: &str, b_transposed: &[i8], n: usize, k: usize) -> Option<PreparedB> {
+            debug_assert_eq!(b_transposed.len(), n * k, "B length must be n * k");
+            None
+        }
+
+        pub fn kernel(&self) -> &'static str {
+            unreachable!("scalar-fallback PreparedB is never constructed")
         }
 
         pub fn matmul(&self, _a: &[u8], _m: usize, _unquant: f32, _bias: &[f32]) -> Vec<f32> {
@@ -434,4 +615,4 @@ mod imp {
     }
 }
 
-pub use imp::{backend, gemm_threads, prepared_bytes, PreparedB};
+pub use imp::{available_kernels, backend, gemm_threads, prepared_bytes, PreparedB};

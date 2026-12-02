@@ -1,59 +1,102 @@
-// Thin C-ABI shim over the vendored gemmology i8mm kernel (the same kernel the
-// marian-fork uses on ARM). It exposes exactly the two operations inference-rs
-// needs for the shifted int8 affine (`int8shiftAlphaAll`):
+// Thin C-ABI shim over the vendored gemmology int8 kernels (the ones the
+// marian-fork and Firefox use). It exposes exactly the operations Lingojet needs
+// for the shifted int8 affine (`int8shiftAlphaAll`):
 //
-//   1. gemmology_prepare_b  — one-time transform of a logical transposed int8
-//      weight [n, k] (row-major, w[n*k + kk]) into gemmology's register-blocked
-//      layout. Returns an opaque handle owning aligned memory.
-//   2. gemmology_multiply   — out[m,n] = unquant * (A[m,k] . W[k,n]) + bias[n],
-//      where A is the shifted uint8 activation and `bias` is the *prepared* bias
-//      (the caller folds in the +127 shift correction, matching marian).
+//   1. prepare_b  — one-time transform of a logical transposed int8 weight
+//      [n, k] (row-major, w[n*k + kk]) into gemmology's register-blocked layout.
+//      Returns an opaque handle owning aligned memory.
+//   2. multiply   — out[m,n] = unquant * (A[m,k] . W[k,n]) + bias[n], where A is
+//      the shifted uint8 activation and `bias` is the *prepared* bias (the caller
+//      folds in the +127 shift correction, matching marian).
 //
-// Numerics are identical to the scalar `ops::intgemm_affine`: the integer
-// accumulation is exact, and the callback does `float(acc)*unquant + bias`, the
-// same formula. `tests/gemm_parity.rs` asserts bit-for-bit-close equality
-// against that scalar kernel, which is itself validated against the marian
-// oracle — so this path inherits that validation transitively.
+// build.rs compiles this file once per instruction set (KERNEL VARIANTS below),
+// each time with that set's compiler flags and a distinct suffix on every
+// exported symbol, and the Rust side (src/gemm.rs) picks the best one the CPU
+// runs, once, at startup.
 //
-// gemmology requires: k % 16 == 0 (NEON int8 register width) and rows padded to
-// a multiple of 8 columns, with 16-byte-aligned operands (it uses aligned SIMD
-// loads/stores). This shim owns all aligned, zero-padded scratch buffers so the
-// Rust side can pass plain, unaligned slices. If k is not a multiple of 16,
-// gemmology_prepare_b returns null and the caller falls back to the scalar path.
+// Numerics follow the scalar `ops::intgemm_affine`: the callback does
+// `float(acc)*unquant + bias`, the same formula. The integer accumulation is
+// exact on every kernel but the maddubs ones (SSSE3, AVX2), which sum pairs of
+// products in a saturating int16 lane, as Firefox does on those CPUs.
+// `tests/gemm_parity.rs` checks each compiled kernel against the scalar one,
+// which is itself validated against the marian oracle.
+//
+// gemmology requires k to be a multiple of the int8 register width (16 on ARM
+// and SSSE3, 32 on AVX2, 64 on AVX-512) and rows padded to a multiple of 8
+// columns, with aligned operands. This shim owns all aligned, zero-padded
+// scratch buffers so the Rust side can pass plain, unaligned slices. If k is not
+// a multiple of the register width, prepare_b returns null and the caller falls
+// back to the scalar path.
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-
-#ifdef LINGOJET_GEMM_THREADS
-// Intra-op GEMM parallelism (feature `gemm-threads`): a persistent thread pool
-// that plays gemmology's ExecutionEngine role, splitting one matmul's output
-// columns across cores. Only these headers are pulled in under the feature.
-#include <condition_variable>
-#include <functional>
-#include <mutex>
-#include <thread>
-#include <vector>
-#endif
+#include <type_traits>
 
 #include "gemmology.h"
 
-namespace {
-
-// The compiled kernel arch. build.rs defines exactly one of these per target and
-// compiles this shim with the matching `-m` flags: aarch64 uses the i8mm
-// dot-product path (the same kernel the marian-fork uses on ARM), x86_64 uses the
-// AVX2 int8 path. Other targets don't compile the shim at all (build.rs falls back
-// to the scalar kernel), so the #error only fires on a build.rs/arch mismatch.
+// KERNEL VARIANTS. build.rs defines exactly one LINGOJET_GEMM_* and the matching
+// LINGOJET_SUFFIX per compilation:
+//   I8MM      aarch64 with i8mm (Apple M2 and later, A15 and later, recent
+//             Android): gemmology's usdot kernel. Exact.
+//   DOTPROD   aarch64 with dotprod (Apple M1, A13, A14, most Android since
+//             2019): the sdot kernel below, on the NEON layout. Exact.
+//   NEON      any aarch64: gemmology's NEON kernel (widening multiplies). Exact.
+//   AVX512VNNI, AVXVNNI  x86_64 with VNNI: gemmology's vpdpbusd kernels. Exact.
+//   AVX2, SSSE3          x86_64: gemmology's maddubs kernels. Saturating.
 #if defined(LINGOJET_GEMM_I8MM)
 using Arch = xsimd::i8mm<xsimd::neon64>;
+#elif defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
+using Arch = xsimd::neon64;
+#elif defined(LINGOJET_GEMM_AVX512VNNI)
+using Arch = xsimd::avx512vnni<xsimd::avx512bw>;
+#elif defined(LINGOJET_GEMM_AVXVNNI)
+using Arch = xsimd::avxvnni;
 #elif defined(LINGOJET_GEMM_AVX2)
 using Arch = xsimd::avx2;
+#elif defined(LINGOJET_GEMM_SSSE3)
+using Arch = xsimd::ssse3;
 #else
-#error "lingojet: build.rs must define the gemmology arch (LINGOJET_GEMM_I8MM or LINGOJET_GEMM_AVX2)"
+#error "lingojet: build.rs must define one LINGOJET_GEMM_* kernel variant"
 #endif
+
+#ifndef LINGOJET_SUFFIX
+#error "lingojet: build.rs must define LINGOJET_SUFFIX"
+#endif
+#define LJ_CAT2(a, b) a##b
+#define LJ_CAT(a, b) LJ_CAT2(a, b)
+#define LJ_FN(name) LJ_CAT(name, LINGOJET_SUFFIX)
+
+// On ARM the multiply is Lingojet's own kernel (arm_rows below) on gemmology's
+// layout: it computes several rows of A per loaded weight register, which
+// gemmology's one-row loop does not.
+#if defined(LINGOJET_GEMM_I8MM) || defined(LINGOJET_GEMM_DOTPROD) || \
+    defined(LINGOJET_GEMM_NEON)
+#define LINGOJET_ARM_KERNEL
+#include <arm_neon.h>
+#endif
+#if defined(LINGOJET_GEMM_DOTPROD) && !defined(__ARM_FEATURE_DOTPROD)
+#error "lingojet: the dotprod kernel must be compiled with +dotprod"
+#endif
+#if defined(LINGOJET_GEMM_I8MM) && !defined(__ARM_FEATURE_MATMUL_INT8)
+#error "lingojet: the i8mm kernel must be compiled with +i8mm"
+#endif
+// The signed kernels (sdot, NEON's signed widening multiply) need the weight
+// column sums: see arm_rows.
+#if defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
+#define LINGOJET_COLUMN_SUMS
+#endif
+
+#ifdef LINGOJET_GEMM_THREADS
+// The shared pool (src/gemm_pool.cpp), reached through its C ABI.
+extern "C" size_t lingojet_gemm_pool_size();
+extern "C" void lingojet_gemm_pool_run(size_t start, size_t end, size_t stride,
+                                       void (*job)(void *, size_t), void *ctx);
+#endif
+
+namespace {
 
 // Retained bytes of prepared-B weight buffers (the persistent C++ allocations
 // invisible to dhat, which only sees the Rust heap). Reported for memory
@@ -62,9 +105,10 @@ std::atomic<size_t> g_prepared_bytes{0};
 
 // gemmology packs 8 output columns per group (kColStride, constant across arches)
 // and blocks the inner dimension by one int8 SIMD register. kRegElems is that
-// register's width in int8 lanes — the same `batch8::size` gemmology's
-// PrepareBQuantizedTransposed uses (16 for NEON/i8mm, 32 for AVX2, 64 for AVX-512),
-// so deriving it from Arch keeps the pad/stride/read-row logic correct per target.
+// register's width in int8 lanes, the same `batch8::size` gemmology's
+// PrepareBQuantizedTransposed uses (16 for ARM and SSSE3, 32 for AVX2, 64 for
+// AVX-512), so deriving it from Arch keeps the pad/stride/read-row logic correct
+// per target.
 constexpr size_t kColStride = 8;
 constexpr size_t kRegElems = xsimd::batch<int8_t, Arch>::size;
 
@@ -79,141 +123,147 @@ inline void *aligned(size_t bytes) {
 }
 
 struct PreparedB {
-  int8_t *data;  // register-blocked, 16-byte aligned; logically [n_pad, k]
+  int8_t *data;  // register-blocked, aligned; logically [n_pad, k]
   size_t n;      // logical output columns
   size_t n_pad;  // padded up to a multiple of kColStride (8)
-  size_t k;      // inner dimension (a multiple of kRegElems, 16)
+  size_t k;      // inner dimension (a multiple of kRegElems)
+#if defined(LINGOJET_COLUMN_SUMS)
+  // 128 * (sum of column j's weights), per padded column: the exact integer
+  // correction of the signed kernels (see arm_rows).
+  int32_t *col_sum128;
+#endif
 };
 
 #ifdef LINGOJET_GEMM_THREADS
-
-// A persistent thread pool that satisfies gemmology's ExecutionEngine concept:
-// `operator()(Start, End, Stride, f)` runs `f(i)` for i in [Start, End) step
-// Stride across the pool, blocking until all indices are done. gemmology's
-// int8 `Multiply` drives it over the output-column groups (stride 8), so the
-// columns of one matmul are computed on separate cores — the same weight and
-// activation are read by all workers and each writes disjoint output columns,
-// so there is no shared mutable state and the result is bit-identical to the
-// sequential kernel.
-//
-// The workers are created once and parked on a condition variable between calls
-// (unlike gemmology's shipped StdThreadExecutionEngine, which spawns and joins a
-// fresh set of threads on every call — far too costly at the decoder's per-token
-// cadence). The size comes from LINGOJET_GEMM_THREADS (env) and defaults to 1, i.e.
-// the pool is inert until explicitly asked for cores, so merely compiling the
-// feature changes nothing at runtime.
-class GemmPool {
- public:
-  static GemmPool &instance() {
-    static GemmPool pool;
-    return pool;
-  }
-
-  size_t size() const { return nthreads_; }
-
+// gemmology's ExecutionEngine concept, served by the shared pool: runs `f(i)`
+// for i in [start, end) step `stride` across the pool's cores.
+struct PoolEngine {
   template <class F>
   void operator()(size_t start, size_t end, size_t stride, F &&f) {
-    if (end <= start) return;
-    const size_t iters = (end - start + stride - 1) / stride;
-    const size_t nt = iters < nthreads_ ? iters : nthreads_;
-    if (nt <= 1) {  // too little work to farm out — run inline.
-      for (size_t i = start; i < end; i += stride) f(i);
-      return;
-    }
-    std::function<void(size_t)> job = [&](size_t i) { f(i); };
-    const size_t chunk = (iters + nt - 1) / nt;  // iterations per worker
-    {
-      std::unique_lock<std::mutex> lk(mtx_);
-      job_ = &job;
-      start_ = start;
-      stride_ = stride;
-      iters_ = iters;
-      chunk_ = chunk;
-      ntasks_ = nt;
-      remaining_ = nt - 1;  // workers 1..nt-1; the caller runs stripe 0
-      ++generation_;
-      cv_work_.notify_all();
-    }
-    run_stripe(0);  // caller participates
-    std::unique_lock<std::mutex> lk(mtx_);
-    cv_done_.wait(lk, [&] { return remaining_ == 0; });
-    job_ = nullptr;
+    using Fn = std::remove_const_t<std::remove_reference_t<F>>;
+    lingojet_gemm_pool_run(
+        start, end, stride,
+        [](void *ctx, size_t i) { (*static_cast<Fn *>(ctx))(i); },
+        const_cast<Fn *>(&f));
   }
-
- private:
-  GemmPool() {
-    const char *env = std::getenv("LINGOJET_GEMM_THREADS");
-    long n = env ? std::strtol(env, nullptr, 10) : 1;
-    if (n < 1) n = 1;
-    nthreads_ = static_cast<size_t>(n);
-    for (size_t w = 1; w < nthreads_; ++w)
-      workers_.emplace_back([this, w] { worker_loop(w); });
-  }
-
-  ~GemmPool() {
-    {
-      std::unique_lock<std::mutex> lk(mtx_);
-      stop_ = true;
-      cv_work_.notify_all();
-    }
-    for (auto &t : workers_) t.join();
-  }
-
-  // Run this worker/caller's contiguous stripe of the iteration space. Reads the
-  // job fields without the lock: they are set before the workers are woken and
-  // are not modified until every stripe has completed (operator() waits), so the
-  // job is stable for the duration.
-  void run_stripe(size_t w) {
-    const size_t lo = w * chunk_;
-    size_t hi = lo + chunk_;
-    if (hi > iters_) hi = iters_;
-    for (size_t it = lo; it < hi; ++it) (*job_)(start_ + it * stride_);
-  }
-
-  void worker_loop(size_t w) {
-    size_t seen = 0;
-    for (;;) {
-      std::unique_lock<std::mutex> lk(mtx_);
-      cv_work_.wait(lk, [&] { return stop_ || generation_ != seen; });
-      if (stop_) return;
-      seen = generation_;
-      const bool has_work = w < ntasks_;
-      lk.unlock();
-      if (has_work) run_stripe(w);
-      if (has_work) {
-        lk.lock();
-        if (--remaining_ == 0) cv_done_.notify_one();
-      }
-    }
-  }
-
-  size_t nthreads_ = 1;
-  std::vector<std::thread> workers_;
-  std::mutex mtx_;
-  std::condition_variable cv_work_, cv_done_;
-  bool stop_ = false;
-  size_t generation_ = 0;
-  // Current job, valid only while operator() is running (guarded by the barrier).
-  std::function<void(size_t)> *job_ = nullptr;
-  size_t start_ = 0, stride_ = 0, iters_ = 0, chunk_ = 0, ntasks_ = 0, remaining_ = 0;
 };
 
 // Parallelize a matmul only when it is big enough that splitting its columns
 // beats the dispatch overhead: below this many multiply-accumulates
-// (A_rows·width·B_cols) the sequential kernel wins. Tuned so the full-vocab
+// (A_rows*width*B_cols) the sequential kernel wins. Tuned so the full-vocab
 // output projection and the encoder's layers (large row counts) thread while the
-// decoder's tiny per-token matmuls stay sequential. See notes/11.
+// decoder's tiny per-token matmuls stay sequential.
 constexpr size_t kParallelMinWork = size_t{1} << 22;  // ~4.2M MACs
+#endif
 
-#endif  // LINGOJET_GEMM_THREADS
+#if defined(LINGOJET_ARM_KERNEL)
+// The 8 int32 column totals of `sums` (four lanes each, summed whole), reduced
+// the way gemmology's NEON Pack0123 does.
+inline void reduce8(const int32x4_t *s, int32x4_t &lo, int32x4_t &hi) {
+  lo = vpaddq_s32(vpaddq_s32(s[0], s[1]), vpaddq_s32(s[2], s[3]));
+  hi = vpaddq_s32(vpaddq_s32(s[4], s[5]), vpaddq_s32(s[6], s[7]));
+}
+
+// float(acc) * unquant + bias, as two separate operations (no fused
+// multiply-add), the scalar kernel's formula. `corr` is the integer correction
+// of the signed kernels, null for usdot.
+inline void finish8(int32x4_t lo, int32x4_t hi, const int32_t *corr, float unquant,
+                    const float *bias, float *out) {
+  const float32x4_t q = vdupq_n_f32(unquant);
+  if (corr) {
+    lo = vaddq_s32(lo, vld1q_s32(corr));
+    hi = vaddq_s32(hi, vld1q_s32(corr + 4));
+  }
+  vst1q_f32(out, vaddq_f32(vmulq_f32(vcvtq_f32_s32(lo), q), vld1q_f32(bias)));
+  vst1q_f32(out + 4, vaddq_f32(vmulq_f32(vcvtq_f32_s32(hi), q), vld1q_f32(bias + 4)));
+}
+
+// One 16-byte slice of a row of A, ready for the kernel's instruction, and the
+// accumulation of its products with 16 weights of one column into `s`.
+//
+// usdot (i8mm) multiplies unsigned by signed, as A (the shifted activation,
+// 0..255) times W needs. sdot (dotprod) and NEON's widening multiply are signed
+// by signed: they take a - 128 = a XOR 0x80 as a signed byte, and since
+// sum(a*w) = sum((a - 128)*w) + 128*sum(w), the second term, which depends on
+// the column only, is computed once when the weight is prepared and added in
+// int32 before the conversion to float. Every kernel thus gets the exact integer
+// sum, as the scalar one does. On NEON, a product of two signed bytes fits in
+// int16 (at most 16384) and is widened to int32 before any sum, so nothing
+// saturates.
+#if defined(LINGOJET_GEMM_I8MM)
+using AVec = uint8x16_t;
+inline AVec load_a(const uint8_t *p) { return vld1q_u8(p); }
+inline int32x4_t accumulate(int32x4_t s, AVec x, int8x16_t w) {
+  return vusdotq_s32(s, x, w);
+}
+#else
+using AVec = int8x16_t;
+inline AVec load_a(const uint8_t *p) {
+  return vreinterpretq_s8_u8(veorq_u8(vld1q_u8(p), vdupq_n_u8(0x80)));
+}
+#if defined(LINGOJET_GEMM_DOTPROD)
+inline int32x4_t accumulate(int32x4_t s, AVec x, int8x16_t w) {
+  return vdotq_s32(s, x, w);
+}
+#else
+inline int32x4_t accumulate(int32x4_t s, AVec x, int8x16_t w) {
+  s = vpadalq_s16(s, vmull_s8(vget_low_s8(x), vget_low_s8(w)));
+  return vpadalq_s16(s, vmull_high_s8(x, w));
+}
+#endif
+#endif
+
+// Rows r..r+R of A against one group of 8 output columns (starting at g): each
+// weight register is loaded once and serves the R rows.
+template <size_t R>
+inline void arm_block(const uint8_t *A, size_t r, const PreparedB *h, size_t g,
+                      const int32_t *corr, float unquant, const float *bias,
+                      float *out) {
+  const size_t k = h->k, n_pad = h->n_pad, kblocks = k / 16;
+  const int8_t *Bg = h->data + g * k;  // the group's registers, k-block major
+  int32x4_t s[R][8];
+  for (size_t i = 0; i < R; ++i)
+    for (size_t c = 0; c < 8; ++c) s[i][c] = vdupq_n_s32(0);
+  for (size_t kb = 0; kb < kblocks; ++kb) {
+    AVec x[R];
+    for (size_t i = 0; i < R; ++i) x[i] = load_a(A + (r + i) * k + 16 * kb);
+    const int8_t *b = Bg + kb * 16 * kColStride;
+    for (size_t c = 0; c < 8; ++c) {
+      const int8x16_t w = vld1q_s8(b + 16 * c);
+      for (size_t i = 0; i < R; ++i) s[i][c] = accumulate(s[i][c], x[i], w);
+    }
+  }
+  for (size_t i = 0; i < R; ++i) {
+    int32x4_t lo, hi;
+    reduce8(s[i], lo, hi);
+    finish8(lo, hi, corr, unquant, bias + g, out + (r + i) * n_pad + g);
+  }
+}
+
+// Every row of A against the group of 8 output columns starting at g, three
+// rows at a time (3 x 8 accumulators, 3 slices of A and a weight register fit
+// the 32 NEON registers), then the remainder.
+void arm_rows(const uint8_t *A, const PreparedB *h, size_t m, size_t g,
+              float unquant, const float *bias, float *out) {
+#if defined(LINGOJET_COLUMN_SUMS)
+  const int32_t *corr = h->col_sum128 + g;
+#else
+  const int32_t *corr = nullptr;
+#endif
+  size_t r = 0;
+  for (; r + 3 <= m; r += 3) arm_block<3>(A, r, h, g, corr, unquant, bias, out);
+  if (m - r == 2) arm_block<2>(A, r, h, g, corr, unquant, bias, out);
+  if (m - r == 1) arm_block<1>(A, r, h, g, corr, unquant, bias, out);
+}
+#endif
 
 }  // namespace
 
 extern "C" {
 
 // Prepare a logical transposed int8 weight [n, k] (w[col*k + kk]) into
-// gemmology's layout. Returns null if k is not a multiple of 16.
-void *gemmology_prepare_b(const int8_t *b_transposed, size_t n, size_t k) {
+// gemmology's layout. Returns null if k is not a multiple of the register width.
+void *LJ_FN(gemmology_prepare_b)(const int8_t *b_transposed, size_t n, size_t k) {
   if (k % kRegElems != 0) return nullptr;
   const size_t n_pad = round_up(n, kColStride);
 
@@ -226,51 +276,77 @@ void *gemmology_prepare_b(const int8_t *b_transposed, size_t n, size_t k) {
   int8_t *packed = static_cast<int8_t *>(aligned(n_pad * k));
   gemmology::PrepareBQuantizedTransposed<Arch>(src, packed, /*cols=*/k,
                                                /*rows=*/n_pad);
+
+  PreparedB *h = new PreparedB{};
+  h->data = packed;
+  h->n = n;
+  h->n_pad = n_pad;
+  h->k = k;
+  size_t bytes = n_pad * k;
+#if defined(LINGOJET_COLUMN_SUMS)
+  h->col_sum128 = static_cast<int32_t *>(aligned(n_pad * sizeof(int32_t)));
+  for (size_t j = 0; j < n_pad; ++j) {
+    int32_t sum = 0;
+    for (size_t kk = 0; kk < k; ++kk) sum += src[j * k + kk];
+    h->col_sum128[j] = 128 * sum;
+  }
+  bytes += n_pad * sizeof(int32_t);
+#endif
   std::free(src);
 
-  g_prepared_bytes.fetch_add(n_pad * k, std::memory_order_relaxed);
-  return new PreparedB{packed, n, n_pad, k};
+  g_prepared_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  return h;
 }
 
-void gemmology_free_b(void *handle) {
+void LJ_FN(gemmology_free_b)(void *handle) {
   if (!handle) return;
   PreparedB *h = static_cast<PreparedB *>(handle);
-  g_prepared_bytes.fetch_sub(h->n_pad * h->k, std::memory_order_relaxed);
+  size_t bytes = h->n_pad * h->k;
+#if defined(LINGOJET_COLUMN_SUMS)
+  bytes += h->n_pad * sizeof(int32_t);
+  std::free(h->col_sum128);
+#endif
+  g_prepared_bytes.fetch_sub(bytes, std::memory_order_relaxed);
   std::free(h->data);
   delete h;
 }
 
-// Total retained bytes of prepared-B weight buffers (persistent C++ allocations).
-size_t gemmology_prepared_bytes() {
+// Total retained bytes of this kernel's prepared-B weight buffers.
+size_t LJ_FN(gemmology_prepared_bytes)() {
   return g_prepared_bytes.load(std::memory_order_relaxed);
 }
 
 // Number of cores the intra-op GEMM pool will use (feature `gemm-threads` +
-// LINGOJET_GEMM_THREADS). 1 means the pool is inert (sequential); 0 means the feature
-// wasn't compiled in. Lets the harness report which mode is live.
-size_t gemmology_gemm_threads() {
+// LINGOJET_GEMM_THREADS). 1 means the pool is inert (sequential); 0 means the
+// feature wasn't compiled in.
+size_t LJ_FN(gemmology_gemm_threads)() {
 #ifdef LINGOJET_GEMM_THREADS
-  return GemmPool::instance().size();
+  return lingojet_gemm_pool_size();
 #else
   return 0;
 #endif
 }
 
-// The compiled kernel's xsimd arch name ("i8mm+neon64", "avx2", ...). Sourced
-// from the arch actually instantiated above, so the Rust side (and CI) can prove
-// which SIMD kernel is live rather than trusting it didn't silently fall back to
-// scalar. Returns a static string; never null.
-const char *gemmology_backend_name() { return Arch::name(); }
+// The kernel's name ("i8mm+neon64", "dotprod+neon64", "avx2", ...), from the
+// arch actually instantiated above, so the Rust side (and CI) can prove which
+// SIMD kernel is live. Returns a static string; never null.
+const char *LJ_FN(gemmology_backend_name)() {
+#if defined(LINGOJET_GEMM_DOTPROD)
+  return "dotprod+neon64";
+#else
+  return Arch::name();
+#endif
+}
 
 // Read logical row `id` (0 <= id < n) of the packed weight back into `out`
 // (length k), inverting PrepareBQuantizedTransposed. That pack is a pure
 // register-blocked reshuffle (no arithmetic, no interleave): the register holding
 // row `id`, channel-block `cb` sits at index
 //   reg = ((id / kColStride) * (k / kRegElems) + cb) * kColStride + (id % kColStride)
-// and each register is kRegElems contiguous channels — so a row is k/kRegElems
+// and each register is kRegElems contiguous channels, so a row is k/kRegElems
 // contiguous kRegElems-byte copies. Lets the caller drop the raw int8 copy and
 // serve embedding lookups out of this one packed buffer.
-void gemmology_read_row(const void *handle, size_t id, int8_t *out) {
+void LJ_FN(gemmology_read_row)(const void *handle, size_t id, int8_t *out) {
   const PreparedB *h = static_cast<const PreparedB *>(handle);
   const size_t kblocks = h->k / kRegElems;
   const size_t row_block = id / kColStride;
@@ -285,15 +361,14 @@ void gemmology_read_row(const void *handle, size_t id, int8_t *out) {
 // (row-major), `bias` is the prepared bias of length n, `out` is [m, n]
 // row-major. All caller buffers may be unaligned; the shim stages aligned
 // copies as gemmology requires aligned SIMD access.
-void gemmology_multiply(void *handle, const uint8_t *a, size_t m, float unquant,
-                        const float *bias, float *out) {
+void LJ_FN(gemmology_multiply)(void *handle, const uint8_t *a, size_t m, float unquant,
+                               const float *bias, float *out) {
   const PreparedB *h = static_cast<const PreparedB *>(handle);
   const size_t k = h->k, n = h->n, n_pad = h->n_pad;
 
   // Aligned scratch, allocated per call and freed at the end. (A persistent
-  // per-weight or shared cache was tried and *raised* settled RSS — the retained
-  // peak-sized buffers sit on top of the allocator's working set — so we keep
-  // the transient form.) gemmology needs 16-byte-aligned A/bias/out.
+  // per-weight or shared cache was tried and *raised* settled RSS: the retained
+  // peak-sized buffers sit on top of the allocator's working set.)
   uint8_t *a_al = static_cast<uint8_t *>(aligned(m * k));
   std::memcpy(a_al, a, m * k);
 
@@ -303,21 +378,33 @@ void gemmology_multiply(void *handle, const uint8_t *a, size_t m, float unquant,
 
   float *out_al = static_cast<float *>(aligned(m * n_pad * sizeof(float)));
 
+#if defined(LINGOJET_ARM_KERNEL)
+  auto group = [&](size_t g) { arm_rows(a_al, h, m, g, unquant, bias_al, out_al); };
+#ifdef LINGOJET_GEMM_THREADS
+  if (lingojet_gemm_pool_size() > 1 && m * k * n_pad >= kParallelMinWork) {
+    PoolEngine{}(0, n_pad, kColStride, group);
+  } else {
+    for (size_t g = 0; g < n_pad; g += kColStride) group(g);
+  }
+#else
+  for (size_t g = 0; g < n_pad; g += kColStride) group(g);
+#endif
+#else
   auto callback =
       gemmology::callbacks::UnquantizeAndAddBiasAndWrite(unquant, bias_al, out_al);
-
 #ifdef LINGOJET_GEMM_THREADS
-  // Route only the large matmuls through the pool (Option A). The column split
-  // is bit-identical to the sequential kernel (disjoint output columns, same
+  // Route only the large matmuls through the pool. The column split is
+  // bit-identical to the sequential kernel (disjoint output columns, same
   // integer accumulation), so this never moves a logit.
-  GemmPool &pool = GemmPool::instance();
-  if (pool.size() > 1 && m * k * n_pad >= kParallelMinWork) {
+  if (lingojet_gemm_pool_size() > 1 && m * k * n_pad >= kParallelMinWork) {
+    PoolEngine pool;
     gemmology::Shift::Multiply<Arch>(a_al, h->data, m, k, n_pad, callback, pool);
   } else {
     gemmology::Shift::Multiply<Arch>(a_al, h->data, m, k, n_pad, callback);
   }
 #else
   gemmology::Shift::Multiply<Arch>(a_al, h->data, m, k, n_pad, callback);
+#endif
 #endif
 
   // Copy the valid [m, :n] region back into the caller's tight [m, n] buffer.

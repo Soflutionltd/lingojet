@@ -1,21 +1,56 @@
 // Compiles the gemmology SIMD shim (src/gemmology_shim.cpp) when the `gemmology`
-// feature is on and a kernel is wired for the target. On success it emits
-// `--cfg gemmology_simd`; otherwise it falls back to the portable scalar kernel
-// *without failing the build*, so the fast default still builds and runs on any
-// target. aarch64 uses the i8mm dot-product kernel, x86_64 the AVX2 kernel.
+// feature is on, once per kernel variant the target architecture has (below),
+// each with its own instruction-set flags and symbol suffix. src/gemm.rs picks the
+// best variant the CPU runs at startup. For every variant built it emits
+// `--cfg lingojet_kernel_<name>`, and `--cfg gemmology_simd` when at least one
+// was; a variant that fails to build is left out *without failing the build*, and
+// with none the portable scalar kernel is used, so the fast default still builds
+// and runs on any target.
 //
-// Setting LINGOJET_REQUIRE_SIMD flips that fallback into a hard error: any
-// reason we'd otherwise drop to the scalar kernel (unsupported arch, missing
-// headers, a failed C++ build, `portable`) becomes a panic. CI sets it so a green
-// build proves the SIMD kernel is actually compiled rather than silently absent.
+// Setting LINGOJET_REQUIRE_SIMD flips that leniency into a hard error: any variant
+// of the target that is not built (unsupported arch, missing headers, a failed
+// C++ build, `portable`) becomes a panic. CI sets it so a green build proves every
+// kernel is actually compiled rather than silently absent.
 //
 // The gemmology/xsimd headers are vendored under vendor/; GEMMOLOGY_DIR /
 // XSIMD_INCLUDE_DIR override the include paths.
+
+/// The kernels of a target architecture: name (cfg and symbol suffix), the
+/// shim's define, and the compiler flags enabling its instructions.
+const AARCH64_KERNELS: &[(&str, &str, &[&str])] = &[
+    // -march=armv8.4-a+i8mm enables __ARM_FEATURE_MATMUL_INT8 (usdot).
+    ("i8mm", "LINGOJET_GEMM_I8MM", &["-march=armv8.4-a+i8mm"]),
+    (
+        "dotprod",
+        "LINGOJET_GEMM_DOTPROD",
+        &["-march=armv8.2-a+dotprod"],
+    ),
+    ("neon", "LINGOJET_GEMM_NEON", &["-march=armv8-a"]),
+];
+const X86_64_KERNELS: &[(&str, &str, &[&str])] = &[
+    (
+        "avx512vnni",
+        "LINGOJET_GEMM_AVX512VNNI",
+        &[
+            "-mavx512f",
+            "-mavx512cd",
+            "-mavx512dq",
+            "-mavx512bw",
+            "-mavx512vnni",
+        ],
+    ),
+    ("avxvnni", "LINGOJET_GEMM_AVXVNNI", &["-mavx2", "-mavxvnni"]),
+    ("avx2", "LINGOJET_GEMM_AVX2", &["-mavx2"]),
+    ("ssse3", "LINGOJET_GEMM_SSSE3", &["-mssse3"]),
+];
 
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(gemmology_simd)");
+    for (name, _, _) in AARCH64_KERNELS.iter().chain(X86_64_KERNELS) {
+        println!("cargo::rustc-check-cfg=cfg(lingojet_kernel_{name})");
+    }
     // `fast_gemm` is the single "a `gemm::PreparedB` fast path exists" switch the
     // engine/weights dispatch keys off. It is set by *either* accelerated backend:
     // the native gemmology FFI kernel (`gemmology_simd`, below) or the pure-Rust
@@ -44,7 +79,9 @@ fn main() {
         if require_simd {
             panic!("lingojet: LINGOJET_REQUIRE_SIMD is set but {reason}");
         }
-        println!("cargo::warning=lingojet: {reason} — using the scalar kernel.");
+        println!(
+            "cargo::warning=lingojet: {reason}; it is left out (the scalar kernel stands in)."
+        );
     };
 
     // Scalar kernel unless the SIMD kernel is both requested and not opted out.
@@ -56,15 +93,9 @@ fn main() {
         return;
     }
 
-    // Pick the arch-specific xsimd kernel + the `-m` flags to compile it with. The
-    // define selects the `Arch` in the shim (see gemmology_shim.cpp). Targets not
-    // listed here have no wired kernel and fall back to the scalar path.
-    let (arch_define, arch_flag) = match arch.as_str() {
-        // -march=armv8.4-a+i8mm enables __ARM_FEATURE_MATMUL_INT8 (usdot).
-        "aarch64" => ("LINGOJET_GEMM_I8MM", "-march=armv8.4-a+i8mm"),
-        // AVX2 baseline: runs on every x86-64-v2+ CPU. The exact VNNI kernels
-        // behind CPUID dispatch are a possible follow-up.
-        "x86_64" => ("LINGOJET_GEMM_AVX2", "-mavx2"),
+    let kernels = match arch.as_str() {
+        "aarch64" => AARCH64_KERNELS,
+        "x86_64" => X86_64_KERNELS,
         _ => {
             bail(format!("no SIMD kernel wired for `{arch}` yet"));
             return;
@@ -89,33 +120,56 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=src/gemmology_shim.cpp");
+    println!("cargo:rerun-if-changed=src/gemm_pool.cpp");
     println!("cargo:rerun-if-changed={}", header.display());
     println!("cargo:rerun-if-env-changed=GEMMOLOGY_DIR");
     println!("cargo:rerun-if-env-changed=XSIMD_INCLUDE_DIR");
 
-    let mut build = cc::Build::new();
-    build
-        .cpp(true)
-        .std("c++17")
-        .flag(arch_flag)
-        .define(arch_define, None)
-        .opt_level(3)
-        .include(&gemmology)
-        .include(&xsimd)
-        .file("src/gemmology_shim.cpp");
-    // Intra-op GEMM parallelism (feature `gemm-threads`): compile the persistent
-    // pool in the shim. Off otherwise, so the shim has no threading code at all.
-    if std::env::var_os("CARGO_FEATURE_GEMM_THREADS").is_some() {
-        build.define("LINGOJET_GEMM_THREADS", None);
-    }
-    let result = build.try_compile("gemmology_shim");
-
-    match result {
-        Ok(()) => {
-            println!("cargo::rustc-cfg=gemmology_simd");
-            // Native FFI kernel is live: the shared "fast PreparedB exists" switch.
-            println!("cargo::rustc-cfg=fast_gemm");
+    // Intra-op GEMM parallelism (feature `gemm-threads`): one pool shared by the
+    // kernels, compiled with the baseline instruction set (see gemm_pool.cpp).
+    let threads = std::env::var_os("CARGO_FEATURE_GEMM_THREADS").is_some();
+    if threads {
+        let pool = cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .opt_level(3)
+            .file("src/gemm_pool.cpp")
+            .try_compile("lingojet_gemm_pool");
+        if let Err(e) = pool {
+            bail(format!("the GEMM thread pool did not build ({e})"));
+            return;
         }
-        Err(e) => bail(format!("gemmology C++ build failed ({e})")),
+    }
+
+    let mut built = 0;
+    for (name, define, flags) in kernels {
+        let mut build = cc::Build::new();
+        build
+            .cpp(true)
+            .std("c++17")
+            .define(define, None)
+            .define("LINGOJET_SUFFIX", Some(format!("_{name}").as_str()))
+            .opt_level(3)
+            .include(&gemmology)
+            .include(&xsimd)
+            .file("src/gemmology_shim.cpp");
+        for flag in *flags {
+            build.flag(flag);
+        }
+        if threads {
+            build.define("LINGOJET_GEMM_THREADS", None);
+        }
+        match build.try_compile(&format!("gemmology_shim_{name}")) {
+            Ok(()) => {
+                println!("cargo::rustc-cfg=lingojet_kernel_{name}");
+                built += 1;
+            }
+            Err(e) => bail(format!("the {name} kernel did not build ({e})")),
+        }
+    }
+    if built > 0 {
+        println!("cargo::rustc-cfg=gemmology_simd");
+        // Native FFI kernel is live: the shared "fast PreparedB exists" switch.
+        println!("cargo::rustc-cfg=fast_gemm");
     }
 }

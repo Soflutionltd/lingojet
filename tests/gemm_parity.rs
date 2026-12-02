@@ -1,6 +1,7 @@
 #![cfg(any(feature = "gemmology", fast_gemm))]
-//! Cheat-proof parity for the accelerated int8 GEMM: gemmology (i8mm on ARM, AVX2
-//! on x86) natively, and the pure-Rust wasm SIMD128 kernel on `wasm32 + simd128`.
+//! Cheat-proof parity for the accelerated int8 GEMM: every gemmology kernel the
+//! CPU runs natively (i8mm, dotprod and NEON on ARM; AVX-512 VNNI, AVX-VNNI, AVX2
+//! and SSSE3 on x86), and the pure-Rust wasm SIMD128 kernel on `wasm32 + simd128`.
 //!
 //! The accelerated GEMM must match the scalar [`ops::intgemm_affine`] — the kernel
 //! already validated against the marian oracle (`tests/int8_parity.rs`,
@@ -73,6 +74,17 @@ fn argmax_row(v: &[f32], row: usize, n: usize) -> usize {
 /// regime (full-range weights) is characterized separately in
 /// `full_range_matches_only_on_exact_backends`. See gemm-backends.md.
 fn check(m: usize, k: usize, n: usize, seed: u64) -> bool {
+    // Every compiled kernel this CPU runs, not only the one selected: a
+    // machine with i8mm also checks the dotprod and NEON kernels that older
+    // chips will run. Plus the selected path through `PreparedB::new`.
+    let mut ran = check_on(None, m, k, n, seed);
+    for kernel in gemm::available_kernels() {
+        ran |= check_on(Some(kernel), m, k, n, seed);
+    }
+    ran
+}
+
+fn check_on(kernel: Option<&str>, m: usize, k: usize, n: usize, seed: u64) -> bool {
     let mut r = Lcg(seed);
     let a: Vec<u8> = (0..m * k).map(|_| r.byte()).collect();
     // `i8 % 64` lands in [-63, 63] — see the maddubs int16 bound above.
@@ -85,8 +97,14 @@ fn check(m: usize, k: usize, n: usize, seed: u64) -> bool {
     // no C++ compiler), or this `k` isn't a multiple of the register width: nothing
     // to compare against, so skip. `matches_scalar_across_shapes` enforces that not
     // *everything* skipped when a SIMD backend is required.
-    let Some(prepared) = PreparedB::new(&b, n, k) else {
-        eprintln!("skip m={m} k={k} n={n}: SIMD kernel did not prepare this shape");
+    let prepared = match kernel {
+        Some(name) => PreparedB::new_on(name, &b, n, k),
+        None => PreparedB::new(&b, n, k),
+    };
+    let Some(prepared) = prepared else {
+        eprintln!(
+            "skip m={m} k={k} n={n} kernel={kernel:?}: SIMD kernel did not prepare this shape"
+        );
         return false;
     };
     let gem = prepared.matmul(&a, m, unquant, &bias);
@@ -100,7 +118,8 @@ fn check(m: usize, k: usize, n: usize, seed: u64) -> bool {
         // exact; allow a hair for f32 reassociation.
         assert!(
             d <= 1e-2 + 1e-4 * s.abs(),
-            "value mismatch m={m} k={k} n={n} idx={i}: scalar={s} gemmology={g} diff={d}"
+            "value mismatch m={m} k={k} n={n} idx={i} kernel={}: scalar={s} gemmology={g} diff={d}",
+            prepared.kernel()
         );
     }
     // Greedy decode only reads the per-row argmax, so pin that exactly.
@@ -108,12 +127,13 @@ fn check(m: usize, k: usize, n: usize, seed: u64) -> bool {
         assert_eq!(
             argmax_row(&scalar, row, n),
             argmax_row(&gem, row, n),
-            "argmax mismatch m={m} k={k} n={n} row={row}"
+            "argmax mismatch m={m} k={k} n={n} row={row} kernel={}",
+            prepared.kernel()
         );
     }
     eprintln!(
-        "ok m={m} k={k} n={n} max_diff={max_diff:.2e} backend={}",
-        gemm::backend()
+        "ok m={m} k={k} n={n} max_diff={max_diff:.2e} kernel={}",
+        prepared.kernel()
     );
     true
 }
@@ -191,6 +211,16 @@ fn simd_backend_is_live_when_required() {
              build.rs did not compile the SIMD shim for this target"
         );
     }
+    if require_simd() {
+        // The baseline kernel of the architecture runs on every CPU of it: a
+        // build without it would leave old chips on the scalar kernel.
+        let kernels = gemm::available_kernels();
+        eprintln!("available kernels = {kernels:?}");
+        #[cfg(target_arch = "aarch64")]
+        assert!(kernels.contains(&"arm64+neon"), "no NEON kernel in {kernels:?}");
+        #[cfg(target_arch = "x86_64")]
+        assert!(kernels.contains(&"ssse3"), "no SSSE3 kernel in {kernels:?}");
+    }
     if require_scalar() {
         assert_eq!(
             backend, "scalar",
@@ -236,31 +266,36 @@ fn full_range_matches_only_on_exact_backends() {
     let unquant = 0.000_7_f32;
 
     let scalar = ops::intgemm_affine(&a, m, k, &b, n, unquant, &bias);
-    let Some(prepared) = PreparedB::new(&b, n, k) else {
+    let kernels = gemm::available_kernels();
+    if kernels.is_empty() {
         eprintln!("skip: no SIMD backend built for this target");
         return;
-    };
-    let gem = prepared.matmul(&a, m, unquant, &bias);
-
-    let max_diff = scalar
-        .iter()
-        .zip(&gem)
-        .map(|(&s, &g)| (s - g).abs())
-        .fold(0.0f32, f32::max);
-    let backend = gemm::backend();
-    eprintln!(
-        "full-range max_diff={max_diff:.3e} backend={backend} (saturates={})",
-        backend_saturates(backend)
-    );
-
-    if !backend_saturates(backend) {
-        // Exact backend (usdot / VNNI / scalar): must match even on adversarial data.
-        assert!(
-            max_diff <= 1e-2 + 1e-4 * scalar.iter().map(|s| s.abs()).fold(0.0, f32::max),
-            "exact backend {backend} diverged from scalar on full-range inputs (max_diff={max_diff})"
-        );
     }
-    // Saturating backend: divergence here is expected and documented, not a failure.
+    for backend in kernels {
+        let Some(prepared) = PreparedB::new_on(backend, &b, n, k) else {
+            eprintln!("skip: {backend} did not prepare this shape");
+            continue;
+        };
+        let gem = prepared.matmul(&a, m, unquant, &bias);
+        let max_diff = scalar
+            .iter()
+            .zip(&gem)
+            .map(|(&s, &g)| (s - g).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "full-range max_diff={max_diff:.3e} backend={backend} (saturates={})",
+            backend_saturates(backend)
+        );
+        if !backend_saturates(backend) {
+            // Exact backend (usdot / sdot / NEON / VNNI / scalar): must match even
+            // on adversarial data.
+            assert!(
+                max_diff <= 1e-2 + 1e-4 * scalar.iter().map(|s| s.abs()).fold(0.0, f32::max),
+                "exact backend {backend} diverged from scalar on full-range inputs (max_diff={max_diff})"
+            );
+        }
+    }
+    // A saturating backend's divergence is expected and documented, not a failure.
 }
 }
 
@@ -308,6 +343,6 @@ fn rejects_k_not_multiple_of_register_width() {
     // The int8 register is 16 (i8mm/SSE), 32 (AVX2), or 64 (AVX-512) wide; k=24 is
     // a multiple of none, so the wrapper reports None and the caller keeps the
     // scalar kernel regardless of which backend is compiled.
-    assert!(PreparedB::new(&vec![0i8; 3 * 24], 3, 24).is_none());
+    assert!(PreparedB::new(&[0i8; 3 * 24], 3, 24).is_none());
 }
 }
