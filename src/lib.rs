@@ -88,3 +88,6 @@ pub mod loader;
 /// Translate a built website into other languages (feature `cli`).
 #[cfg(feature = "cli")]
 pub mod site;
+/// The JavaScript interface (feature `wasm`).
+#[cfg(feature = "wasm")]
+pub mod wasm;

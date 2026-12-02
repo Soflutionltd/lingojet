@@ -44,6 +44,9 @@ ureq = { version = "2", optional = true }
 # fall back to `BasicSegmenter`; the CLI and the wasm/npm build both enable it.
 icu_segmenter = { version = "2", optional = true }
 
+# The JavaScript interface for the `wasm` feature.
+wasm-bindgen = { version = "0.2.130", optional = true }
+
 # HTML parsing and editing for the `html` feature (html5ever underneath).
 dom_query = { version = "0.30", optional = true }
 
@@ -128,6 +131,10 @@ net = ["download", "dep:ureq"]
 # Translate HTML pages and keep their markup (`src/html.rs`): inline elements
 # go back around the words they covered, through the model's alignment.
 html = ["dep:dom_query"]
+
+# The JavaScript interface (`src/wasm.rs`), for the npm package: build for
+# wasm32-unknown-unknown with `-C target-feature=+simd128`, then wasm-bindgen.
+wasm = ["dep:wasm-bindgen", "discovery", "html", "icu-segmenter"]
 
 # The `lingojet` command: translate a built website into other languages
 # (`lingojet site dist --from fr --to en,de`), downloading the models it needs,
