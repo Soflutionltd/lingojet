@@ -62,6 +62,8 @@ lingojet site dist --from fr --to en,de,es --site-url https://example.com
 - **Corrections**: `.lingojet/corrections.json` holds translations written by hand, `{"en": {"<fragment>": "<translation>"}}`, the fragment copied from `memory.json`. They win over the model and are never overwritten.
 - **Speed**: a sentence that is a single stretch of text goes through one batch over every core; models are downloaded once, from Mozilla, into the user cache folder.
 
+Where the translation reorders words, an element follows its words and can come out in two parts; none is dropped. One inside a word the model reads whole (`H<sub>2</sub>O`) is lost. Links side by side, and menus of links, are translated link by link; a line break ends a sentence.
+
 Only what the build writes is translated: pages rendered on demand by a server, or text added by JavaScript after the page loads, need the browser package (roadmap).
 
 ### GitHub Actions
