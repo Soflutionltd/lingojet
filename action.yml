@@ -1,0 +1,78 @@
+name: Lingojet site translation
+description: Translate a built website into other languages, on the runner, with Lingojet (no API, no key).
+branding:
+  icon: globe
+  color: blue
+
+inputs:
+  dir:
+    description: The built site (dist, build, public...).
+    required: true
+  from:
+    description: The language the site is written in (fr, en, de...).
+    required: true
+  to:
+    description: The languages to translate it into, comma-separated (en,de,es).
+    required: true
+  site-url:
+    description: The address of the site (https://example.com), for the links between languages (hreflang).
+    required: false
+    default: ""
+  base:
+    description: The path the site is served under, if not the root (/docs).
+    required: false
+    default: /
+  memory:
+    description: The translation memory and corrections folder; commit it to translate only what changed.
+    required: false
+    default: .lingojet
+
+runs:
+  using: composite
+  steps:
+    - name: Lingojet version
+      id: version
+      shell: bash
+      run: |
+        # The command is built from this action's own source, once per version.
+        cd "$GITHUB_ACTION_PATH"
+        sum() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; }
+        hash=$(find Cargo.toml Cargo.lock build.rs src vendor -type f -print0 | sort -z | xargs -0 cat | sum | cut -c1-16)
+        echo "hash=$hash" >> "$GITHUB_OUTPUT"
+        echo "bin=$RUNNER_TOOL_CACHE/lingojet/$hash" >> "$GITHUB_OUTPUT"
+
+    - name: Cache the command
+      id: command
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.version.outputs.bin }}
+        key: lingojet-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.hash }}
+
+    - name: Build the command
+      if: steps.command.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install --locked --path "$GITHUB_ACTION_PATH" --features cli --bin lingojet --root "${{ steps.version.outputs.bin }}"
+
+    - name: Cache the models
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/lingojet/models
+          ~/Library/Caches/lingojet/models
+          ~/AppData/Local/lingojet/models
+        key: lingojet-models-${{ runner.os }}-${{ inputs.from }}-${{ inputs.to }}
+        restore-keys: lingojet-models-${{ runner.os }}-
+
+    - name: Translate
+      shell: bash
+      env:
+        LINGOJET_DIR: ${{ inputs.dir }}
+        LINGOJET_FROM: ${{ inputs.from }}
+        LINGOJET_TO: ${{ inputs.to }}
+        LINGOJET_SITE_URL: ${{ inputs.site-url }}
+        LINGOJET_BASE: ${{ inputs.base }}
+        LINGOJET_MEMORY: ${{ inputs.memory }}
+      run: |
+        args=(site "$LINGOJET_DIR" --from "$LINGOJET_FROM" --to "$LINGOJET_TO" --base "$LINGOJET_BASE" --memory "$LINGOJET_MEMORY")
+        if [ -n "$LINGOJET_SITE_URL" ]; then args+=(--site-url "$LINGOJET_SITE_URL"); fi
+        "${{ steps.version.outputs.bin }}/bin/lingojet" "${args[@]}"
