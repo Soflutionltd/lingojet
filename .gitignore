@@ -15,3 +15,8 @@ node_modules/
 /bindings/android/lingojet/src/main/jniLibs/
 /bindings/android/local.properties
 /bindings/android/.kotlin/
+/bindings/python/.venv/
+/bindings/python/python/lingojet/*.so
+/bindings/python/python/lingojet/*.pyd
+__pycache__/
+.pytest_cache/

@@ -1,0 +1,22 @@
+[package]
+name = "lingojet-python"
+version = "0.1.0"
+edition = "2021"
+description = "Python bindings for Lingojet (PyO3)."
+license = "MPL-2.0"
+repository = "https://github.com/Soflutionltd/lingojet"
+publish = false
+
+[lib]
+name = "_lingojet"
+crate-type = ["cdylib"]
+
+[dependencies]
+lingojet = { path = "../..", features = ["fast", "threads", "icu-segmenter", "html", "net"] }
+# One wheel per platform for every Python from 3.10 (the stable ABI).
+pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }
+
+[build-dependencies]
+# Lets `cargo build` link the extension on macOS (Python's symbols resolve at
+# import), as maturin does.
+pyo3-build-config = "0.30"

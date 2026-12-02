@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "lingojet"
+version = "0.1.0"
+description = "Instant on-device translation: fast, private, lightweight, in Rust."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MPL-2.0"
+keywords = ["translation", "machine-translation", "offline", "nlp"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Text Processing :: Linguistic",
+]
+
+[project.urls]
+Repository = "https://github.com/Soflutionltd/lingojet"
+
+[tool.maturin]
+module-name = "lingojet._lingojet"
+python-source = "python"

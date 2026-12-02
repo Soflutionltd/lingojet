@@ -12,7 +12,7 @@ categories = ["text-processing", "science"]
 [workspace]
 # The Swift and Kotlin bindings (UniFFI) live in their own crate, so the engine
 # keeps no UniFFI dependency.
-members = [".", "bindings/lingojet-ffi"]
+members = [".", "bindings/lingojet-ffi", "bindings/python"]
 
 [lib]
 name = "lingojet"
