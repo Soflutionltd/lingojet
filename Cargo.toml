@@ -12,11 +12,10 @@ categories = ["text-processing", "science"]
 [lib]
 name = "lingojet"
 path = "src/lib.rs"
-# rlib for normal Rust consumers (cli/oracle/wasm crates); cdylib so the lean
-# engine can be built as a standalone shared object for the native-vs-wasm size
-# comparison (release_build.py --wasm-size). The cdylib is harmless for native
-# builds — nothing links against it — and only materializes when explicitly built.
-crate-type = ["rlib", "cdylib"]
+# rlib for Rust consumers; cdylib and staticlib for the C interface (feature
+# `capi`, header include/lingojet.h): a shared library (.so, .dylib, .dll) and a
+# static one (.a, .lib) to link from C, C++, Swift, Kotlin, Python, Node...
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 # Memory-map the model file (feature `mmap`, on under `fast`): weight tensors
@@ -66,12 +65,13 @@ mmap = ["dep:memmap2"]
 # large load/retained memory win, and a throughput win with `gemmology`.
 lean-embed = []
 
-# Request the vendored gemmology SIMD kernel for the shifted int8 affine
-# (`ops::intgemm_affine`) instead of the scalar Rust loop. build.rs compiles it
-# only where a kernel exists (aarch64 i8mm and x86_64 AVX2 today) and a
-# C++17 toolchain is present, emitting `--cfg gemmology_simd`; otherwise the
-# `gemm` module is a scalar-returning stub and callers use the scalar kernel.
-# Numerically identical to the scalar path (see tests/gemm_parity.rs).
+# Request the SIMD kernels for the shifted int8 affine (`ops::intgemm_affine`)
+# instead of the scalar Rust loop. build.rs compiles one per instruction set
+# (aarch64: i8mm, dotprod, NEON; x86_64: AVX-512 VNNI, AVX-VNNI, AVX2, SSSE3)
+# when a C++17 toolchain is present, emitting `--cfg gemmology_simd`, and
+# src/gemm.rs picks the fastest one the CPU runs; otherwise the `gemm` module is
+# a scalar-returning stub and callers use the scalar kernel. Numerically
+# identical to the scalar path (see tests/gemm_parity.rs).
 gemmology = []
 
 # Data-parallel batch translation (Option B): `Engine::translate_batch` /
@@ -94,6 +94,11 @@ gemm-threads = ["gemmology"]
 # `--no-default-features` (e.g. `cargo build --features portable`), for
 # reproducible/audited builds, wasm, or targets without a C++ compiler.
 portable = []
+
+# The C interface (`src/capi.rs`, header `include/lingojet.h`): load a model,
+# translate, free, from any language with a C FFI. Off by default; build the
+# libraries with `cargo build --release --features capi`.
+capi = []
 
 # Portable model *discovery*: Remote Settings record parsing (`remote`), pivot /
 # catalog routing (`route`), and the pure `cache::verify_and_decompress` (sha256 +

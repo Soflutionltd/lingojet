@@ -1,0 +1,22 @@
+# Generates include/lingojet.h from src/capi.rs:
+#   cbindgen --config cbindgen.toml --output include/lingojet.h src/capi.rs
+# CI checks that the committed header is up to date (--verify).
+language = "C"
+include_guard = "LINGOJET_H"
+cpp_compat = true
+documentation = true
+documentation_style = "c99"
+usize_is_size_t = true
+sys_includes = ["stddef.h", "stdint.h"]
+no_includes = true
+header = """/* Lingojet: on-device machine translation. MPL 2.0.
+ * The C interface of the engine, generated from src/capi.rs by cbindgen
+ * (cbindgen --config cbindgen.toml --output include/lingojet.h src/capi.rs).
+ *
+ * Link with liblingojet (cargo build --release --features capi). Strings are
+ * UTF-8 and NUL-terminated; a failing call returns NULL or -1 and leaves a
+ * message for lingojet_last_error(). */"""
+
+
+[export]
+include = ["LingojetEngine"]

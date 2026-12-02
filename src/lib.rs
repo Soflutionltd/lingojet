@@ -44,6 +44,9 @@
 
 // Tolerance comparator, built only for `cargo test` so the ops unit tests can
 // assert against it. The public comparison harness lives in `lingojet-oracle`.
+/// The C interface (feature `capi`), header `include/lingojet.h`.
+#[cfg(feature = "capi")]
+pub mod capi;
 #[cfg(test)]
 mod compare;
 pub mod engine;
