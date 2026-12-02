@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><title>Vérification</title></head>
+<body>
+	<p id="link">Lisez <a href="#cgv" id="cgv">nos conditions générales</a> avant de commander.</p>
+	<label id="field">Votre nom <input id="name"></label>
+	<div id="list"></div>
+	<script>
+		window.clicked = 0;
+		document.getElementById('cgv').addEventListener('click', (event) => { event.preventDefault(); window.clicked++; });
+		document.getElementById('name').value = 'Antoine';
+	</script>
+</body>
+</html>

@@ -15,6 +15,8 @@ import { createTranslator, supported } from './index.js';
 
 const STORE = 'lingojet';
 const BATCH = 24;
+/** Translations kept for repeats; the oldest go beyond this many. */
+const MEMO_MAX = 5000;
 
 /** The words of the offer, in the visitor's language. */
 const WORDS = {
@@ -56,13 +58,20 @@ export async function translatePage(options) {
 			filesUrl: options.filesUrl,
 			recordsUrl: options.recordsUrl
 		}));
-	const rules = /** @type {Record<string, string[]>} */ (await translator.rules());
+	/** @type {Record<string, string[]>} */
+	let rules;
+	try {
+		rules = await translator.rules();
+	} catch (error) {
+		if (!options.translator) translator.dispose();
+		throw error;
+	}
 	const sets = Object.fromEntries(Object.entries(rules).map(([key, names]) => [key, new Set(names)]));
 	/** Nodes this translation put in the page. */
 	const ours = new WeakSet();
 	/** Text nodes translated in place, with their translation. @type {WeakMap<Node, string>} */
 	const inPlace = new WeakMap();
-	/** @type {({ inserted: Node[], original: Node[] } | { texts: { node: Node, original: string }[] })[]} */
+	/** @type {({ inserted: Node[], original: Node[], moved: { node: Node, parent: Node, next: Node | null }[] } | { texts: { node: Node, original: string }[] })[]} */
 	const applied = [];
 	/** @type {MutationObserver | null} */
 	let observer = null;
@@ -109,7 +118,11 @@ export async function translatePage(options) {
 	const runs = (container, out) => {
 		/** @type {Node[]} */
 		let run = [];
+		/** Only white space: nothing to translate, left out of a run's edges. @param {Node} node */
+		const blank = (node) => node.nodeType === Node.TEXT_NODE && !/[^ \t\n\r\f]/.test(node.nodeValue ?? '');
 		const flush = () => {
+			while (run.length && blank(run[0])) run.shift();
+			while (run.length && blank(run[run.length - 1])) run.pop();
 			if (run.some(hasText)) out.push(run);
 			run = [];
 		};
@@ -144,10 +157,55 @@ export async function translatePage(options) {
 		return box.bottom >= -200 && box.top <= innerHeight + 200;
 	};
 
+	/** An element kept whole inside a run (code, a field, a word not to translate). @param {Node} node */
+	const isAtomic = (node) => node.nodeType === Node.ELEMENT_NODE && kind(/** @type {Element} */ (node)) === 'atomic';
+
 	/**
-	 * Put a translation in place of a run. Text alone is changed in its own
-	 * text node, which frameworks (Svelte, React) keep updating; a run with
-	 * elements is replaced by the translated nodes.
+	 * The shape of a list of nodes: its elements and where text and comments
+	 * sit, adjacent texts as one; an element kept whole counts without its content.
+	 * @param {Node[]} nodes @returns {string}
+	 */
+	const shape = (nodes) => {
+		let out = '';
+		for (const node of nodes) {
+			if (node.nodeType === Node.TEXT_NODE) {
+				if (!out.endsWith('T')) out += 'T';
+			} else if (node.nodeType === Node.COMMENT_NODE) out += 'C';
+			else if (node.nodeType === Node.ELEMENT_NODE) {
+				const element = /** @type {Element} */ (node);
+				out += isAtomic(element) ? `<${element.localName}/>` : `<${element.localName}>${shape([...element.childNodes])}</>`;
+			}
+		}
+		return out;
+	};
+
+	/**
+	 * Pair the texts of the page with those of a translation of the same shape:
+	 * each group of adjacent page texts with the translated text in its place.
+	 * @param {Node[]} page @param {Node[]} translated @param {{ nodes: Node[], text: string }[]} out
+	 */
+	const pairTexts = (page, translated, out) => {
+		let at = 0;
+		for (const node of translated) {
+			if (node.nodeType === Node.TEXT_NODE) {
+				const group = [];
+				while (at < page.length && page[at].nodeType === Node.TEXT_NODE) group.push(page[at++]);
+				out.push({ nodes: group, text: node.nodeValue ?? '' });
+				continue;
+			}
+			while (at < page.length && page[at].nodeType === Node.TEXT_NODE) at++;
+			const own = page[at++];
+			if (node.nodeType === Node.ELEMENT_NODE && !isAtomic(own)) pairTexts([...own.childNodes], [...node.childNodes], out);
+		}
+		return out;
+	};
+
+	/**
+	 * Put a translation in place of a run. When the translation has the run's
+	 * shape (the same elements, only their words changed), the page's own text
+	 * nodes take the new words: elements stay, with what was typed in a field
+	 * and the listeners frameworks put on them. Otherwise the run is replaced by
+	 * the translated nodes, the run's own fields and code moved in unchanged.
 	 * @param {Node[]} run @param {string} html
 	 */
 	const apply = (run, html) => {
@@ -156,40 +214,71 @@ export async function translatePage(options) {
 		if (!parent || !run.every((node) => node.parentNode === parent)) return;
 		const template = document.createElement('template');
 		template.innerHTML = html;
-		const plainText = run.every((node) => node.nodeType !== Node.ELEMENT_NODE);
-		const textOnly = [...template.content.childNodes].every((node) => node.nodeType === Node.TEXT_NODE);
-		if (plainText && textOnly) {
-			const texts = run.filter((node) => node.nodeType === Node.TEXT_NODE);
-			const entry = { texts: texts.map((node) => ({ node, original: node.nodeValue ?? '' })) };
-			texts.forEach((node, index) => {
-				node.nodeValue = index === 0 ? (template.content.textContent ?? '') : '';
-				inPlace.set(node, node.nodeValue);
-			});
+		const fresh = [...template.content.childNodes];
+		if (fresh.length === 0) return;
+		if (shape(run) === shape(fresh)) {
+			const entry = { texts: /** @type {{ node: Node, original: string }[]} */ ([]) };
+			for (const { nodes, text } of pairTexts(run, fresh, [])) {
+				nodes.forEach((node, index) => {
+					entry.texts.push({ node, original: node.nodeValue ?? '' });
+					node.nodeValue = index === 0 ? text : '';
+					inPlace.set(node, node.nodeValue);
+				});
+			}
 			applied.push(entry);
 			return;
+		}
+		// Where the run ends, read before its fields move into the translation.
+		const next = run[run.length - 1].nextSibling;
+		// The run's fields and code, nested ones included, in order; a nested one goes back where it was on restore.
+		const kept = run.flatMap((node) =>
+			isAtomic(node) ? [node] : node instanceof Element ? [...node.querySelectorAll('*')].filter(isAtomic) : []
+		);
+		const moved = [];
+		for (const stand of [...template.content.querySelectorAll('*')].filter(isAtomic)) {
+			const index = kept.findIndex((own) => own.nodeName === stand.nodeName);
+			if (index < 0) continue;
+			const own = kept.splice(index, 1)[0];
+			if (!run.includes(own) && own.parentNode) moved.push({ node: own, parent: own.parentNode, next: own.nextSibling });
+			stand.replaceWith(own);
 		}
 		const inserted = [...template.content.childNodes];
 		for (const node of inserted) {
 			ours.add(node);
 			if (node instanceof Element) node.querySelectorAll('*').forEach((inner) => ours.add(inner));
 		}
-		parent.insertBefore(template.content, first);
-		for (const node of run) parent.removeChild(node);
-		applied.push({ inserted, original: run });
+		parent.insertBefore(template.content, next);
+		for (const node of run) if (node.parentNode === parent && !inserted.includes(node) && !ours.has(node)) parent.removeChild(node);
+		applied.push({ inserted, original: run, moved });
 	};
+
+	/** The run still as it was read: nothing moved, translated or changed since. @param {Node[]} run @param {(string | null)[]} read */
+	const unchanged = (run, read) =>
+		run.every((node, index) => node.isConnected && node.parentNode === run[0].parentNode && !translated(node) && (read[index] === null || node.nodeValue === read[index]));
 
 	/** Translate the runs under `container`, the visible ones first. @param {Element} container */
 	const translateRuns = async (container) => {
 		const found = runs(container, []);
 		found.sort((a, b) => Number(visible(b)) - Number(visible(a)));
 		for (let start = 0; start < found.length; start += BATCH) {
-			const batch = found.slice(start, start + BATCH).map((run) => ({ run, fragment: run.map(serialize).join('') }));
+			const batch = found.slice(start, start + BATCH).map((run) => ({
+				run,
+				read: run.map((node) => (node.nodeType === Node.TEXT_NODE ? node.nodeValue : null)),
+				fragment: run.map(serialize).join('')
+			}));
 			const missing = [...new Set(batch.map(({ fragment }) => fragment).filter((fragment) => !memo.has(fragment)))];
 			if (missing.length) {
 				const translated = await translator.translateHtml(missing);
 				missing.forEach((fragment, index) => memo.set(fragment, translated[index]));
+				for (const key of memo.keys()) {
+					if (memo.size <= MEMO_MAX) break;
+					memo.delete(key);
+				}
 			}
-			for (const { run, fragment } of batch) apply(run, /** @type {string} */ (memo.get(fragment)));
+			if (stopped) return;
+			for (const { run, read, fragment } of batch) {
+				if (unchanged(run, read)) apply(run, /** @type {string} */ (memo.get(fragment)));
+			}
 			// Its own changes are not news to the observer.
 			observer?.takeRecords();
 		}
@@ -212,6 +301,7 @@ export async function translatePage(options) {
 		const fresh = found.filter(({ element, name }) => !attributes.some((done) => done.element === element && done.name === name));
 		if (fresh.length === 0) return;
 		const translated = await translator.translateTexts(fresh.map(({ value }) => collapse(value).trim()));
+		if (stopped) return;
 		fresh.forEach((entry, index) => {
 			attributes.push(entry);
 			entry.element.setAttribute(entry.name, translated[index]);
@@ -219,71 +309,93 @@ export async function translatePage(options) {
 		observer?.takeRecords();
 	};
 
-	html.setAttribute('lang', translator.to);
-	if (sets.rightToLeft.has(primary(translator.to))) html.setAttribute('dir', 'rtl');
-	await translateRuns(root);
-	if (document.title.trim()) document.title = (await translator.translateTexts([collapse(originalTitle).trim()]))[0];
-	await translateAttributes(root);
-
-	// What the page adds or changes later.
+	/** One pass at a time: two would translate the same runs twice, and the second would take the first's words as the originals. */
+	let queue = Promise.resolve();
+	/** @param {() => Promise<void>} task */
+	const serial = (task) => {
+		const run = queue.then(task);
+		queue = run.catch(() => {});
+		return run;
+	};
+	let stopped = false;
 	/** @type {Set<Element>} */
 	const pending = new Set();
 	let timer = 0;
+
+	const restore = () => {
+		stopped = true;
+		observer?.disconnect();
+		clearTimeout(timer);
+		for (const entry of applied.reverse()) {
+			if ('texts' in entry) {
+				for (const { node, original } of entry.texts) {
+					// A text the page changed since keeps the page's value.
+					if (inPlace.get(node) === node.nodeValue) node.nodeValue = original;
+					inPlace.delete(node);
+				}
+				continue;
+			}
+			const { inserted, original, moved } = entry;
+			const anchor = inserted.find((node) => node.parentNode);
+			const parent = anchor?.parentNode;
+			if (!parent) continue;
+			for (const node of original) parent.insertBefore(node, anchor);
+			for (const node of inserted) if (!original.includes(node)) node.parentNode?.removeChild(node);
+			for (const { node, parent: home, next } of moved.reverse()) home.insertBefore(node, next && next.parentNode === home ? next : null);
+		}
+		for (const { element, name, value } of attributes) element.setAttribute(name, value);
+		applied.length = 0;
+		attributes.length = 0;
+		document.title = originalTitle;
+		if (originalLang === null) html.removeAttribute('lang');
+		else html.setAttribute('lang', originalLang);
+		if (originalDir === null) html.removeAttribute('dir');
+		else html.setAttribute('dir', originalDir);
+	};
+	const dispose = () => {
+		restore();
+		if (!options.translator) translator.dispose();
+	};
+
+	// What the page adds or changes, from the start: a framework may render while the first pass runs.
 	observer = new MutationObserver((mutations) => {
 		for (const mutation of mutations) {
 			const target = mutation.target.nodeType === Node.ELEMENT_NODE ? mutation.target : mutation.target.parentElement;
 			if (target instanceof Element && !translated(mutation.target)) pending.add(target);
 		}
 		clearTimeout(timer);
-		timer = setTimeout(async () => {
+		timer = setTimeout(() => {
 			const containers = [...pending].filter((element) => element.isConnected);
 			pending.clear();
-			for (const container of containers) {
-				// A run sits in a block: translate from the nearest one.
-				let block = container;
-				while (block.parentElement && block !== root && kind(block) !== 'block') block = block.parentElement;
-				await translateRuns(block);
-				await translateAttributes(block);
-			}
+			serial(async () => {
+				for (const container of containers) {
+					if (stopped) return;
+					// A run sits in a block: translate from the nearest one.
+					let block = container;
+					while (block.parentElement && block !== root && kind(block) !== 'block') block = block.parentElement;
+					await translateRuns(block);
+					await translateAttributes(block);
+				}
+			}).catch((error) => console.error(error));
 		}, 200);
 	});
 	observer.observe(root, { childList: true, subtree: true, characterData: true });
 
-	return {
-		to: translator.to,
-		restore() {
-			observer?.disconnect();
-			clearTimeout(timer);
-			for (const entry of applied.reverse()) {
-				if ('texts' in entry) {
-					for (const { node, original } of entry.texts) {
-						// A text the page changed since keeps the page's value.
-						if (inPlace.get(node) === node.nodeValue) node.nodeValue = original;
-						inPlace.delete(node);
-					}
-					continue;
-				}
-				const { inserted, original } = entry;
-				const anchor = inserted.find((node) => node.parentNode);
-				const parent = anchor?.parentNode;
-				if (!parent) continue;
-				for (const node of original) parent.insertBefore(node, anchor);
-				for (const node of inserted) node.parentNode?.removeChild(node);
-			}
-			for (const { element, name, value } of attributes) element.setAttribute(name, value);
-			applied.length = 0;
-			attributes.length = 0;
-			document.title = originalTitle;
-			if (originalLang === null) html.removeAttribute('lang');
-			else html.setAttribute('lang', originalLang);
-			if (originalDir === null) html.removeAttribute('dir');
-			else html.setAttribute('dir', originalDir);
-		},
-		dispose() {
-			this.restore();
-			if (!options.translator) translator.dispose();
-		}
-	};
+	try {
+		html.setAttribute('lang', translator.to);
+		if (sets.rightToLeft.has(primary(translator.to))) html.setAttribute('dir', 'rtl');
+		await serial(async () => {
+			await translateRuns(root);
+			if (document.title.trim() && !stopped) document.title = (await translator.translateTexts([collapse(originalTitle).trim()]))[0];
+			await translateAttributes(root);
+		});
+	} catch (error) {
+		// Nothing half done stays: the page as it was, the worker this call started stopped.
+		dispose();
+		throw error;
+	}
+
+	return { to: translator.to, restore, dispose };
 }
 
 /** The offer, in a shadow root so that the site's styles leave it alone. */
@@ -342,8 +454,9 @@ function offer({ from, to, auto, filesUrl, recordsUrl }) {
 				to,
 				filesUrl,
 				recordsUrl,
-				onProgress: ({ loaded, total }) => {
-					text.textContent = say(3, { pct: total ? `${Math.round((loaded / total) * 100)} %` : '' });
+				onProgress: ({ index, count, loaded, total }) => {
+					const pct = total ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+					text.textContent = say(3, { pct: `${index}/${count} · ${pct} %` });
 				}
 			});
 			text.textContent = say(5);
@@ -391,9 +504,9 @@ function offer({ from, to, auto, filesUrl, recordsUrl }) {
 
 /** Run from a `<script data-lingojet>` tag. */
 function start() {
-	const tag = [...document.querySelectorAll('script[data-lingojet]')].find(
-		(script) => /** @type {HTMLScriptElement} */ (script).src === import.meta.url
-	);
+	// This script's tag; the only data-lingojet tag also counts (a CDN may redirect to a pinned version).
+	const tags = [...document.querySelectorAll('script[data-lingojet]')];
+	const tag = tags.find((script) => /** @type {HTMLScriptElement} */ (script).src === import.meta.url) ?? (tags.length === 1 ? tags[0] : undefined);
 	if (!tag || !supported()) return;
 	const from = primary(tag.getAttribute('data-from') ?? document.documentElement.lang ?? '');
 	const to = primary(tag.getAttribute('data-to') ?? navigator.language ?? '');

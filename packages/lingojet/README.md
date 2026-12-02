@@ -47,7 +47,7 @@ WebAssembly SIMD: Chrome 91, Firefox 89, Safari 16.4 or later (`supported()` say
 node test/parity.mjs ../../models/enfr test/texts.txt <native translations>
 ```
 
-`demo/index.html` is a page to try it on (serve this folder over HTTP).
+`demo/index.html` is a page to try it on, `demo/check.html` one with a link that has a click listener and a field with a typed value, both of which must survive the translation (serve this folder over HTTP).
 
 ## License
 
