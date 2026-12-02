@@ -18,9 +18,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// The whitespace marker SentencePiece substitutes for spaces (U+2581).
-const SPACE: char = '\u{2581}';
-/// UTF-8 bytes of `SPACE` (U+2581).
+/// UTF-8 bytes of the whitespace marker SentencePiece substitutes for spaces
+/// (U+2581).
 const SPACE_BYTES: &[u8] = "\u{2581}".as_bytes();
 
 /// SentencePiece piece types, from the `ModelProto` (`type` enum).
