@@ -49,6 +49,9 @@ class GemmPool {
       for (size_t i = start; i < end; i += stride) job(ctx, i);
       return;
     }
+    // One job at a time: the pool holds a single job, and an Engine shared
+    // across threads (feature `threads`) calls in from several at once.
+    std::lock_guard<std::mutex> one_job(call_mtx_);
     {
       std::unique_lock<std::mutex> lk(mtx_);
       job_ = job;
@@ -116,6 +119,7 @@ class GemmPool {
 
   size_t nthreads_ = 1;
   std::vector<std::thread> workers_;
+  std::mutex call_mtx_;  // held for a whole run()
   std::mutex mtx_;
   std::condition_variable cv_work_, cv_done_;
   bool stop_ = false;
