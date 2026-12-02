@@ -138,13 +138,13 @@ With SvelteKit, translate the prerendered pages (`adapter-static`, or `prerender
 
 ## In the browser
 
-[`lingojet`](packages/lingojet) on npm (not published yet) runs the engine in the visitor's browser, compiled to WebAssembly with SIMD, in a Web Worker: translations identical to the native ones, about 330 words per second on one core of an Apple M2 Pro. One line translates a live page, offered to the visitor in their language, including what the page adds later:
+[`lingojet`](packages/lingojet) on npm (not published yet) runs the engine in the visitor's browser, compiled to WebAssembly with SIMD (relaxed SIMD where the browser has it), in Web Workers, one per spare core up to four: translations identical to the native ones, about 790 words per second on one core of an Apple M2 Max in Chrome, a 1,500-word page in about 0.7 s on four, the part on screen in about 0.25 s. One line translates a live page, offered to the visitor in their language, including what the page adds later:
 
 ```html
 <script type="module" src="https://cdn.jsdelivr.net/npm/lingojet/src/page.js" data-lingojet data-from="fr"></script>
 ```
 
-The models come from Lingojet's mirror of Mozilla's, [`lingojet-models`](https://github.com/Soflutionltd/lingojet-models), served at `https://lingojet-models.soflution.com` and cached by the browser: Mozilla's own file server refuses Chrome. `cargo build --target wasm32-unknown-unknown --features wasm` with `-C target-feature=+simd128` builds the engine, `packages/lingojet/build.sh` the package.
+The models come from Lingojet's mirror of Mozilla's, [`lingojet-models`](https://github.com/Soflutionltd/lingojet-models), served at `https://lingojet-models.soflution.com` and cached by the browser: Mozilla's own file server refuses Chrome. `cargo build --target wasm32-unknown-unknown --features wasm` with `-C target-feature=+simd128` (and `+relaxed-simd` for the faster build) builds the engine, `packages/lingojet/build.sh` the package.
 
 ## From C and other languages
 
