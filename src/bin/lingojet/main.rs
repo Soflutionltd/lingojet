@@ -53,7 +53,8 @@ Options:
   -h, --help          Show this help
   -V, --version       Show the version
 
-Models are downloaded once, from Mozilla, into the user cache folder.";
+Models are downloaded once, from Lingojet's mirror of Mozilla's models,
+into the user cache folder (Mozilla's servers when the mirror is down).";
 
 struct Args {
     /// A folder, or a live site's address.

@@ -74,7 +74,7 @@ lingojet site dist --from fr --to en,de,es --site-url https://example.com
 - **Links**: a link to a page leads to the same page in the same language; images, styles and other files are still reached. With `--site-url`, every page lists its languages for search engines (`hreflang`), the originals included. `--base /docs` for a site served under a path.
 - **Translation memory**: `.lingojet/memory.json` keeps the translation of every fragment of the site. A later run translates only what changed (a site of 50 pages republished with one new paragraph translates that paragraph), and the same menu or footer on every page is translated once. Commit the folder to keep it between CI runs.
 - **Corrections**: `.lingojet/corrections.json` holds translations written by hand, `{"en": {"<fragment>": "<translation>"}}`, the fragment copied from `memory.json`. They win over the model and are never overwritten.
-- **Speed**: a sentence that is a single stretch of text goes through one batch over every core; models are downloaded once, from Mozilla, into the user cache folder.
+- **Speed**: a sentence that is a single stretch of text goes through one batch over every core; models are downloaded once, from Lingojet's mirror, into the user cache folder.
 
 Where the translation reorders words, an element follows its words and can come out in two parts; none is dropped. One inside a word the model reads whole (`H<sub>2</sub>O`) is lost. Links side by side, and menus of links, are translated link by link; a line break ends a sentence.
 
@@ -268,7 +268,7 @@ Measured on an Apple M2 Pro, which runs all the ARM kernels (English to French, 
 
 ## Models
 
-Lingojet runs Marian int8 models in the format Firefox Translations ships. Models are not part of this repository. Host the files you depend on yourself rather than relying on Firefox's own servers, which are provisioned for Firefox.
+Lingojet runs Marian int8 models in the format Firefox Translations ships, released by Mozilla under the MPL 2.0 (like this engine). Models are not part of this repository: the command line, the bindings and the browser package download them, once, from Lingojet's mirror of Mozilla's collection, [`lingojet-models`](https://github.com/Soflutionltd/lingojet-models), served from Cloudflare R2 at `https://lingojet-models.soflution.com` (`records.json`, then each file at its relative location) and refreshed every week. Each file is checked against its SHA-256 before use. When the mirror does not answer, native downloads fall back to Mozilla's servers, which hold the same files. `LINGOJET_RECORDS_URL` points them at another copy: its files are read next to its records file.
 
 What a direction weighs, from Mozilla's registry (December 2026):
 
