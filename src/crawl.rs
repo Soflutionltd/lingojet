@@ -43,6 +43,10 @@ pub struct Crawled {
     pub pages: BTreeMap<String, String>,
     /// Address paths that redirected to a page read, with that page's path.
     pub aliases: BTreeMap<String, String>,
+    /// The origin the site was asked at, when its home page redirected to
+    /// another (`http://example.com` for `https://www.example.com`): links
+    /// still written with it are links to the site.
+    pub former: Option<String>,
 }
 
 const MANIFEST: &str = "pages.json";
@@ -318,6 +322,34 @@ pub fn decode(bytes: &[u8], content_type: &str) -> String {
     encoding.decode(bytes).0.into_owned()
 }
 
+/// A page decoded into UTF-8, saying so: a `<meta>` that names another
+/// charset would have browsers read the page (and its copies) wrongly.
+fn declare_utf8(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let Some(at) = lower.find("charset") else {
+        return html.to_string();
+    };
+    let label: String = lower[at + "charset".len()..]
+        .trim_start_matches([' ', '=', '"', '\''])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if label.is_empty() || label == "utf-8" || label == "utf8" {
+        return html.to_string();
+    }
+    let doc = dom_query::Document::from(html);
+    doc.select("meta[charset]").set_attr("charset", "utf-8");
+    for meta in doc.select("meta[http-equiv]").nodes() {
+        let equiv = meta
+            .attr("http-equiv")
+            .map(|value| value.to_ascii_lowercase());
+        if equiv.as_deref() == Some("content-type") {
+            meta.set_attr("content", "text/html; charset=utf-8");
+        }
+    }
+    doc.html().to_string()
+}
+
 /// Whether `file` can sit next to the files already taken: neither a file
 /// where a folder of it is, nor a folder where it is a file, whatever the case.
 fn fits(file: &str, files: &HashSet<String>, folders: &HashSet<String>) -> bool {
@@ -353,13 +385,27 @@ pub fn crawl(
     // The home page first: it may move the site (http to https, the bare domain to www).
     let home = get(&format!("{origin}{start_path}"))?
         .ok_or_else(|| format!("{start}: no HTML page there"))?;
+    let mut former = None;
     if let Some(moved) = origin_of(&home.url).filter(|moved| *moved != origin) {
         progress(&format!("{origin} redirects to {moved}: reading {moved}"));
-        origin = moved;
+        former = Some(std::mem::replace(&mut origin, moved));
     }
+    // The path of an address on the site, written with its origin or its former one.
+    let on_site = |url: &str| {
+        path_on(&origin, url).or_else(|| former.as_deref().and_then(|former| path_on(former, url)))
+    };
     let robots = match get(&format!("{origin}/robots.txt")) {
         Ok(Some(text)) => Robots::parse(&text.body),
-        _ => Robots { rules: Vec::new() },
+        Ok(None) => Robots { rules: Vec::new() },
+        // As Google does: a robots.txt that fails keeps robots out, until it answers.
+        Err(error) => {
+            progress(&format!(
+                "{origin}/robots.txt failed ({error}): only the home page is read"
+            ));
+            Robots {
+                rules: vec![(false, "/".to_string())],
+            }
+        }
     };
 
     let partial: PathBuf = dir.with_extension("partial");
@@ -371,15 +417,18 @@ pub fn crawl(
 
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut seen: HashSet<String> = HashSet::new();
+    // The home page is read whatever robots.txt says: its address was given.
+    let home_path = path_on(&origin, &home.url).unwrap_or_else(|| "/".to_string());
+    seen.insert(page_key(&start_path));
+    seen.insert(page_key(&home_path));
+    queue.push_back(start_path.clone());
     let mut enqueue = |url: &str, queue: &mut VecDeque<String>| {
-        if let Some(path) = path_on(&origin, url) {
+        if let Some(path) = on_site(url) {
             if worth_reading(&path) && robots.allows(&path) && seen.insert(page_key(&path)) {
                 queue.push_back(path);
             }
         }
     };
-    let home_path = path_on(&origin, &home.url).unwrap_or_else(|| "/".to_string());
-    enqueue(&format!("{origin}{home_path}"), &mut queue);
     let mut maps = vec![format!("{origin}/sitemap.xml")];
     let mut read_maps = 0;
     while let Some(map) = maps.pop() {
@@ -398,8 +447,8 @@ pub fn crawl(
         let (listed, index) = locations(&xml.body);
         for url in listed {
             if index {
-                if path_on(&origin, &url).is_some() {
-                    maps.push(url);
+                if let Some(path) = on_site(&url) {
+                    maps.push(format!("{origin}{path}"));
                 }
             } else {
                 enqueue(&url, &mut queue);
@@ -414,6 +463,7 @@ pub fn crawl(
     let mut folders: HashSet<String> = HashSet::new();
     let mut first = Some(home);
     while let Some(path) = queue.pop_front() {
+        // The home page, fetched already, is always first in the queue.
         if pages.len() >= max_pages {
             progress(&format!("stopped at {max_pages} pages (--max-pages)"));
             break;
@@ -447,10 +497,24 @@ pub fn crawl(
             progress(&format!("skipped {url}: not a path a file can have"));
             continue;
         };
+        // `/a/index.html` is `/a/`, a page read already.
+        if let Some(known) = pages.get(&file) {
+            aliases.insert(path.clone(), known.clone());
+            continue;
+        }
         if !fits(&file, &files, &folders) {
             progress(&format!(
                 "skipped {url}: its file {file} clashes with another page's"
             ));
+            continue;
+        }
+        let target = partial.join(&file);
+        let written = target
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&target, declare_utf8(&page.body)));
+        if let Err(error) = written {
+            progress(&format!("skipped {url}: {file}: {error}"));
             continue;
         }
         take(&file, &mut files, &mut folders);
@@ -459,13 +523,6 @@ pub fn crawl(
                 enqueue(&next, &mut queue);
             }
         }
-        let target = partial.join(&file);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("{}: {error}", parent.display()))?;
-        }
-        std::fs::write(&target, &page.body)
-            .map_err(|error| format!("{}: {error}", target.display()))?;
         by_key.insert(page_key(&final_path), final_path.clone());
         if page_key(&final_path) != page_key(&path) {
             aliases.insert(path.clone(), final_path.clone());
@@ -485,6 +542,7 @@ pub fn crawl(
         origin,
         pages,
         aliases,
+        former,
     };
     write_manifest(&partial, &crawled)?;
     if dir.exists() {
@@ -510,6 +568,13 @@ fn write_manifest(dir: &Path, crawled: &Crawled) -> Result<(), String> {
         ("pages".to_string(), object(&crawled.pages)),
         ("aliases".to_string(), object(&crawled.aliases)),
     ]
+    .into_iter()
+    .chain(
+        crawled
+            .former
+            .iter()
+            .map(|former| ("former".to_string(), JsonValue::String(former.clone()))),
+    )
     .into_iter()
     .collect();
     let json = JsonValue::Object(manifest)
@@ -548,6 +613,10 @@ pub fn read_crawled(dir: &Path) -> Result<Crawled, String> {
         origin: origin.clone(),
         pages: strings("pages"),
         aliases: strings("aliases"),
+        former: match fields.get("former") {
+            Some(JsonValue::String(former)) => Some(former.clone()),
+            _ => None,
+        },
     })
 }
 
@@ -653,5 +722,16 @@ mod tests {
             "<meta charset=\"windows-1252\"><p>\u{201c}ok\u{201d}"
         );
         assert_eq!(decode("café".as_bytes(), "text/html"), "café");
+        let page = declare_utf8(
+            r#"<html><head><meta charset="ISO-8859-1"><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1"></head><body>café</body></html>"#,
+        );
+        assert!(page.contains(r#"<meta charset="utf-8">"#), "{page}");
+        assert!(
+            page.contains(r#"content="text/html; charset=utf-8""#),
+            "{page}"
+        );
+        assert!(!page.to_ascii_lowercase().contains("8859"), "{page}");
+        let plain = r#"<meta charset="utf-8"><p>ok</p>"#;
+        assert_eq!(declare_utf8(plain), plain);
     }
 }

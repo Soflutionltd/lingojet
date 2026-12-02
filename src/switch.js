@@ -7,7 +7,7 @@
 // - a switch, always shown, leads to the same page in each language (or to
 //   the home page of a language the page has no copy in), and remembers the
 //   choice (the visitor is then never redirected again): in a cookie for the
-//   domain the original and its copies share, else in each site's own storage,
+//   domain the original and its copies share, and in each site's own storage,
 //   the choice going along in the address (?lingojet_lang=) from one to another.
 // The switch shows language names (default), flags, or both, as set by
 // `lingojet site --switch-style`, or on the tag of a page:
@@ -102,7 +102,8 @@
 	/** An address in another language, carrying the choice when no cookie can. */
 	const carrying = (address, lang) => {
 		const url = new URL(address);
-		if (!shared() && url.host !== location.host) url.searchParams.set(STORE, lang);
+		// Also with a shared domain: a browser refuses a cookie for a public suffix (pages.dev, github.io).
+		if (url.host !== location.host) url.searchParams.set(STORE, lang);
 		return url.href;
 	};
 

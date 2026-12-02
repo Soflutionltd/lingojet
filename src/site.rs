@@ -113,6 +113,9 @@ pub struct Remote {
     /// Address paths that redirected to a page read, with that page's path:
     /// links to them lead to that page's copy.
     pub aliases: BTreeMap<String, String>,
+    /// The origin the site was asked at, when its home page redirected to
+    /// another: links written with it are links to the site.
+    pub former: Option<String>,
     /// Where the copies are written: `<out>/<lang>/`, each ready to be served
     /// at its target address.
     pub out: PathBuf,
@@ -149,7 +152,15 @@ impl Remote {
         read: &HashMap<String, String>,
     ) -> Option<String> {
         let base = format!("{}{}", self.origin, self.pages.get(page)?);
-        let absolute = crate::crawl::absolute(&base, url)?;
+        let mut absolute = crate::crawl::absolute(&base, url)?;
+        if let Some(former) = &self.former {
+            let on_former = absolute
+                .strip_prefix(former.as_str())
+                .filter(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']));
+            if let Some(rest) = on_former {
+                absolute = format!("{}{rest}", self.origin);
+            }
+        }
         let rest = absolute.strip_prefix(&self.origin)?;
         if !(rest.is_empty() || rest.starts_with('/')) {
             return None;

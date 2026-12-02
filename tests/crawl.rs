@@ -170,6 +170,7 @@ fn a_live_site_is_read_and_translated_into_a_standalone_copy() {
             target: "https://{lang}.example.test".to_string(),
             pages: crawled.pages,
             aliases: crawled.aliases,
+            former: crawled.former,
             out: dir.join("out"),
         }),
         switch: true,

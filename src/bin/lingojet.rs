@@ -209,8 +209,9 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Option<Fetched>, String> {
     }
 }
 
-/// Read the live site at `args.dir` into the memory folder.
-fn read_live_site(args: &Args, origin: &str) -> Result<Remote, String> {
+/// Read the live site at `args.dir` into the memory folder: the site, and
+/// the folder its pages are in.
+fn read_live_site(args: &Args, origin: &str) -> Result<(Remote, PathBuf), String> {
     let agent = ureq::AgentBuilder::new()
         .user_agent(concat!(
             "lingojet/",
@@ -228,20 +229,26 @@ fn read_live_site(args: &Args, origin: &str) -> Result<Remote, String> {
         return Err(format!("--target must hold {{lang}}: {target:?}"));
     }
     eprintln!("reading {}", args.dir);
+    // Kept under the address asked for, even when the site moves to another.
+    let dir = source_dir(&args.memory, origin);
     let crawled = crawl(
         &args.dir,
         args.max_pages,
-        &source_dir(&args.memory, origin),
+        &dir,
         &|url| get(&agent, url),
         &|line| eprintln!("{line}"),
     )?;
-    Ok(Remote {
-        origin: crawled.origin,
-        target,
-        pages: crawled.pages,
-        aliases: crawled.aliases,
-        out: args.out.clone(),
-    })
+    Ok((
+        Remote {
+            origin: crawled.origin,
+            target,
+            pages: crawled.pages,
+            aliases: crawled.aliases,
+            former: crawled.former,
+            out: args.out.clone(),
+        },
+        dir,
+    ))
 }
 
 fn with_threads(translation: Translation, threads: usize) -> Translation {
@@ -290,9 +297,9 @@ fn main() -> ExitCode {
         },
         None => None,
     };
-    let dir = match &remote {
-        Some(remote) => source_dir(&args.memory, &remote.origin),
-        None => PathBuf::from(&args.dir),
+    let (remote, dir) = match remote {
+        Some((remote, dir)) => (Some(remote), dir),
+        None => (None, PathBuf::from(&args.dir)),
     };
     let options = SiteOptions {
         dir,
