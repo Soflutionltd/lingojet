@@ -152,14 +152,14 @@ fn require_simd() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn require_simd() -> bool {
-    std::env::var_os("LINGOJET_REQUIRE_SIMD").is_some()
+    std::env::var_os("LINGOJET_REQUIRE_SIMD").is_some_and(|value| !value.is_empty())
 }
 
 /// The mirror of [`require_simd`]: set on the `portable` CI leg to assert the
 /// build really fell back to the scalar kernel (no SIMD compiled), pinning the
 /// "runs everywhere without a C++ toolchain" contract from the other direction.
 fn require_scalar() -> bool {
-    std::env::var_os("LINGOJET_REQUIRE_SCALAR").is_some()
+    std::env::var_os("LINGOJET_REQUIRE_SCALAR").is_some_and(|value| !value.is_empty())
 }
 
 wasm_test! {

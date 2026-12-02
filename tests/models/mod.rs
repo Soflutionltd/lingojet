@@ -18,7 +18,7 @@ macro_rules! model_file {
 /// A model the test needs is missing (`what` says which): skip, or fail when
 /// `LINGOJET_REQUIRE_MODELS` is set.
 pub fn absent(what: &str) {
-    if std::env::var_os("LINGOJET_REQUIRE_MODELS").is_some() {
+    if std::env::var_os("LINGOJET_REQUIRE_MODELS").is_some_and(|value| !value.is_empty()) {
         panic!(
             "LINGOJET_REQUIRE_MODELS is set but {what} is absent: \
              run scripts/fetch_test_models.py"
