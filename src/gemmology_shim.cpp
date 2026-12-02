@@ -160,15 +160,19 @@ inline size_t round_up(size_t x, size_t m) { return (x + m - 1) / m * m; }
 // Aligned allocation sized for SIMD stores, freed with aligned_free. The size
 // is rounded up to the alignment; a zero request still gets a block.
 // posix_memalign rather than std::aligned_alloc: Android only has the latter
-// from API 28, and Microsoft's C library has neither.
+// from API 28, and Microsoft's C library has neither. Out of memory aborts,
+// as Rust's own allocator does, rather than handing a null block to the
+// memset and memcpy that follow.
 inline void *aligned(size_t bytes) {
   size_t n = round_up(bytes ? bytes : 1, 64);
 #if defined(_WIN32)
-  return _aligned_malloc(n, 64);
+  void *block = _aligned_malloc(n, 64);
 #else
   void *block = nullptr;
-  return posix_memalign(&block, 64, n) == 0 ? block : nullptr;
+  if (posix_memalign(&block, 64, n) != 0) block = nullptr;
 #endif
+  if (!block) std::abort();
+  return block;
 }
 
 inline void aligned_free(void *block) {
