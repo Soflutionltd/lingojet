@@ -109,6 +109,9 @@ mod imp {
     kernel!(neon, "neon", || std::arch::is_aarch64_feature_detected!(
         "neon"
     ));
+    // build.rs builds it only for targets that guarantee NEON (armeabi-v7a).
+    #[cfg(lingojet_kernel_neon32)]
+    kernel!(neon32, "neon32", || true);
     #[cfg(lingojet_kernel_avx512vnni)]
     kernel!(avx512vnni, "avx512vnni", || {
         is_x86_feature_detected!("avx512f")
@@ -133,6 +136,8 @@ mod imp {
         dotprod::KERNEL,
         #[cfg(lingojet_kernel_neon)]
         neon::KERNEL,
+        #[cfg(lingojet_kernel_neon32)]
+        neon32::KERNEL,
         #[cfg(lingojet_kernel_avx512vnni)]
         avx512vnni::KERNEL,
         #[cfg(lingojet_kernel_avxvnni)]

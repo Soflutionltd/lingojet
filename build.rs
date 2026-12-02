@@ -27,6 +27,8 @@ const AARCH64_KERNELS: &[(&str, &str, &[&str])] = &[
     ),
     ("neon", "LINGOJET_GEMM_NEON", &["-march=armv8-a"]),
 ];
+/// 32-bit ARM: NEON, which every armeabi-v7a Android device has.
+const ARM_KERNELS: &[(&str, &str, &[&str])] = &[("neon32", "LINGOJET_GEMM_NEON32", &["-mfpu=neon"])];
 const X86_64_KERNELS: &[(&str, &str, &[&str])] = &[
     (
         "avx512vnni",
@@ -48,7 +50,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(gemmology_simd)");
-    for (name, _, _) in AARCH64_KERNELS.iter().chain(X86_64_KERNELS) {
+    for (name, _, _) in AARCH64_KERNELS.iter().chain(ARM_KERNELS).chain(X86_64_KERNELS) {
         println!("cargo::rustc-check-cfg=cfg(lingojet_kernel_{name})");
     }
     // `fast_gemm` is the single "a `gemm::PreparedB` fast path exists" switch the
@@ -100,6 +102,19 @@ fn main() {
     let kernels = match arch.as_str() {
         "aarch64" => AARCH64_KERNELS,
         "x86_64" => X86_64_KERNELS,
+        // NEON is part of the armeabi-v7a ABI, but optional on other 32-bit ARM
+        // targets: its kernel is built only where the target guarantees it, so
+        // it never needs a runtime check (std has no stable one for 32-bit ARM).
+        "arm"
+            if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android")
+                || target_features.split(',').any(|f| f == "neon") =>
+        {
+            ARM_KERNELS
+        }
+        "arm" => {
+            bail("this 32-bit ARM target does not guarantee NEON".into());
+            return;
+        }
         _ => {
             bail(format!("no SIMD kernel wired for `{arch}` yet"));
             return;

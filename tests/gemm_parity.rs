@@ -219,6 +219,8 @@ fn simd_backend_is_live_when_required() {
         assert!(kernels.contains(&"arm64+neon"), "no NEON kernel in {kernels:?}");
         #[cfg(target_arch = "x86_64")]
         assert!(kernels.contains(&"ssse3"), "no SSSE3 kernel in {kernels:?}");
+        #[cfg(target_arch = "arm")]
+        assert!(kernels.contains(&"arm32+neon"), "no NEON kernel in {kernels:?}");
     }
     if require_scalar() {
         assert_eq!(
