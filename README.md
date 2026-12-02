@@ -198,7 +198,7 @@ print(translator.translate("Thanks for your message."))
 ```
 
 ```js
-const { Translator } = require('lingojet-native')
+import { Translator } from 'lingojet-native'
 
 const translator = await Translator.download('en', 'fr')
 console.log(await translator.translate('Thanks for your message.'))
