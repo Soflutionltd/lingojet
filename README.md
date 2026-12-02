@@ -148,7 +148,7 @@ The models come from Lingojet's mirror of Mozilla's, [`lingojet-models`](https:/
 
 ## iOS, macOS and Android
 
-Swift and Kotlin bindings, generated with [UniFFI](https://github.com/mozilla/uniffi-rs) from [`bindings/lingojet-ffi`](bindings/lingojet-ffi), run the engine in the app, with its SIMD kernels (i8mm and dotprod on recent iPhones and Android phones). A `Translator` downloads its models once into a folder the app picks, then translates with no network; a pair without English goes through English. Every call blocks while it works: call it off the main thread.
+Swift and Kotlin bindings, generated with [UniFFI](https://github.com/mozilla/uniffi-rs) from [`bindings/lingojet-ffi`](bindings/lingojet-ffi), run the engine in the app, with its SIMD kernels (i8mm and dotprod on recent iPhones and 64-bit Android phones; 32-bit ARM phones run the slower scalar kernel). A `Translator` downloads its models once into a folder the app picks, then translates with no network; a pair without English goes through English. Every call blocks while it works: call it off the main thread.
 
 ```swift
 import Lingojet
