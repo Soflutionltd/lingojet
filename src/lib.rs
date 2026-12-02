@@ -79,6 +79,9 @@ pub mod route;
 // Native model management (feature `download`; `net` adds the built-in HTTP
 // client). The `std::fs`/`dirs` cache storage lives inside `cache` behind
 // `download`; these modules are native-only.
+/// Read a live website from its address (feature `cli`).
+#[cfg(feature = "cli")]
+pub mod crawl;
 #[cfg(feature = "download")]
 pub mod fetch;
 #[cfg(feature = "download")]

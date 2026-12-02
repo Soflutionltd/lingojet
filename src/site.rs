@@ -40,6 +40,71 @@ pub struct SiteOptions {
     pub base: String,
     /// The folder of the translation memory and the corrections.
     pub memory_dir: PathBuf,
+    /// A site read from its address (`crate::crawl`), translated into
+    /// standalone copies instead of folders next to its pages.
+    pub remote: Option<Remote>,
+}
+
+/// A live site read from its address: where its pages came from, and where
+/// their translations go.
+pub struct Remote {
+    /// `https://example.com`.
+    pub origin: String,
+    /// The address of a translated copy, `{lang}` standing for its language:
+    /// `https://{lang}.example.com` or `https://example.com/{lang}`.
+    pub target: String,
+    /// Each page read, as (file in `dir`, address path).
+    pub pages: BTreeMap<String, String>,
+    /// Where the copies are written: `<out>/<lang>/`, each ready to be served
+    /// at its target address.
+    pub out: PathBuf,
+}
+
+impl Remote {
+    fn target_for(&self, lang: &str) -> String {
+        self.target
+            .replace("{lang}", lang)
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    /// A page's path as a key: decoded, without its trailing slash.
+    fn key(path: &str) -> String {
+        let decoded = percent_decode(path);
+        let trimmed = decoded.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Rewrite one URL of the page in the file `page` for its copy in `lang`:
+    /// a link to a page read leads to that page's copy, anything else of the
+    /// site (images, styles, scripts, pages not read) to the original site.
+    fn rewrite(
+        &self,
+        url: &str,
+        link: bool,
+        page: &str,
+        lang: &str,
+        read: &HashMap<String, String>,
+    ) -> Option<String> {
+        let base = format!("{}{}", self.origin, self.pages.get(page)?);
+        let absolute = crate::crawl::absolute(&base, url)?;
+        let rest = absolute.strip_prefix(&self.origin)?;
+        if !(rest.is_empty() || rest.starts_with('/')) {
+            return None;
+        }
+        let cut = rest.find(['?', '#']).unwrap_or(rest.len());
+        let (path, tail) = rest.split_at(cut);
+        if link {
+            if let Some(found) = read.get(&Remote::key(path)) {
+                return Some(format!("{}{found}{tail}", self.target_for(lang)));
+            }
+        }
+        Some(absolute)
+    }
 }
 
 /// What a language took.
@@ -526,7 +591,34 @@ pub fn translate_site(
         .collect();
     let mut reports = Vec::new();
 
+    // A site read from its address: its pages by path, for links between them.
+    let read: HashMap<String, String> = options
+        .remote
+        .iter()
+        .flat_map(|remote| {
+            remote
+                .pages
+                .values()
+                .map(|path| (Remote::key(path), path.clone()))
+        })
+        .collect();
+    let rewrite = |url: &str, link: bool, page: &str, lang: &str| -> Option<String> {
+        match &options.remote {
+            Some(remote) => remote.rewrite(url, link, page, lang, &read),
+            None => rewrite_url(url, link, page, lang, &base, &page_set),
+        }
+    };
     let alternates = |page: &str| -> Option<Vec<(String, String)>> {
+        if let Some(remote) = &options.remote {
+            let path = remote.pages.get(page)?;
+            let original = format!("{}{path}", remote.origin);
+            let mut links = vec![(from.to_string(), original.clone())];
+            for lang in &targets {
+                links.push((lang.clone(), format!("{}{path}", remote.target_for(lang))));
+            }
+            links.push(("x-default".to_string(), original));
+            return Some(links);
+        }
         let site = options.site_url.as_deref()?;
         let mut links = vec![(from.to_string(), page_url(site, &base, None, page))];
         for lang in &targets {
@@ -608,18 +700,19 @@ pub fn translate_site(
                 );
                 if attribute == "srcset" {
                     return Some(rewrite_srcset(value, &|url| {
-                        rewrite_url(url, false, page_path, lang, &base, &page_set)
+                        rewrite(url, false, page_path, lang)
                     }));
                 }
-                rewrite_url(value, link, page_path, lang, &base, &page_set)
+                rewrite(value, link, page_path, lang)
             });
             page.rewrite_styles(&|css| {
-                rewrite_css_urls(css, &|url| {
-                    rewrite_url(url, false, page_path, lang, &base, &page_set)
-                })
+                rewrite_css_urls(css, &|url| rewrite(url, false, page_path, lang))
             });
             // The page's own address names the translated page.
             page.rewrite_own_address(&|url| {
+                if options.remote.is_some() {
+                    return rewrite(url, true, page_path, lang);
+                }
                 let site = options
                     .site_url
                     .as_deref()
@@ -640,12 +733,14 @@ pub fn translate_site(
                 page.set_body_attribute("data-sveltekit-reload", "");
                 // SvelteKit's start-up script imports its files by relative path.
                 page.rewrite_inline_scripts(&|code| {
-                    rewrite_relative_strings(code, &|path| {
-                        rewrite_url(path, false, page_path, lang, &base, &page_set)
-                    })
+                    rewrite_relative_strings(code, &|path| rewrite(path, false, page_path, lang))
                 });
             }
-            write_file(&options.dir.join(lang).join(page_path), &page.html())?;
+            let out = options
+                .remote
+                .as_ref()
+                .map_or(&options.dir, |remote| &remote.out);
+            write_file(&out.join(lang).join(page_path), &page.html())?;
         }
         report.seconds = started.elapsed().as_secs_f64();
         progress(&format!(
@@ -655,7 +750,8 @@ pub fn translate_site(
         reports.push(report);
     }
 
-    if options.site_url.is_some() {
+    // The originals of a site read from its address stay where they are.
+    if options.site_url.is_some() && options.remote.is_none() {
         for (page_path, html) in &sources {
             let page = Page::parse(html);
             if let Some(links) = alternates(page_path) {
