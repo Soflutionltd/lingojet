@@ -65,14 +65,10 @@ fn argmax_row(v: &[f32], row: usize, n: usize) -> usize {
 /// path actually ran, `false` if it was skipped (no kernel for this target, or `k`
 /// not a multiple of the register width).
 ///
-/// Weights are bounded to ±63 while activations span the full uint8 range. The
-/// AVX2 (and SSE/WASM) int8 kernels sum two `uint8 × int8` products into an int16
-/// lane (`maddubs`) before widening to int32, and that int16 lane saturates at
-/// ±32767; the exact scalar and ARM `usdot` kernels don't have that intermediate.
-/// With `|weight| ≤ 63` the worst pair is `2 × 255 × 63 = 32130 < 32767`, so no
-/// backend saturates and the comparison is exact on every arch. The saturating
-/// regime (full-range weights) is characterized separately in
-/// `full_range_matches_only_on_exact_backends`. See gemm-backends.md.
+/// Weights are bounded to ±63 while activations span the full uint8 range: the
+/// regime where even a kernel summing two products in an int16 lane (gemmology's
+/// maddubs) would be exact. Full-range weights are checked separately, in
+/// `full_range_matches_on_every_backend`.
 fn check(m: usize, k: usize, n: usize, seed: u64) -> bool {
     // Every compiled kernel this CPU runs, not only the one selected: a
     // machine with i8mm also checks the dotprod and NEON kernels that older
@@ -244,23 +240,13 @@ fn simd_backend_is_live_when_required() {
 }
 }
 
-/// Whether a backend accumulates int8 products through a saturating int16 lane
-/// (`maddubs`) rather than straight into int32. These agree with the exact scalar
-/// kernel only while the int16 lane doesn't overflow (see `check`); the exact
-/// backends (ARM `usdot`, x86 VNNI `vpdpbusd`) agree on any input. Keep this in
-/// sync with the table in gemm-backends.md.
-fn backend_saturates(name: &str) -> bool {
-    matches!(name, "avx2" | "ssse3" | "sse2")
-}
-
-// Characterize the saturating vs. exact split on *full-range* inputs (the regime
-// `check` deliberately avoids). This is the test that documents *why* the AVX2
-// numbers differ from ARM/scalar — and, by extension, why Firefox's WASM engine
-// (same `maddubs` path) can differ from this one. Exact backends (including this
-// crate's wasm-simd128 kernel) must still match bit-close; saturating backends are
-// only reported, not required to match.
+// Full-range inputs: weights over all of [-128, 127] and activations over all
+// of [0, 255], where a kernel summing two products in an int16 lane (gemmology's
+// maddubs on SSSE3/AVX2, Firefox's WASM engine) would saturate. Every kernel of
+// this crate accumulates exactly (usdot, sdot, NEON and x86 widening multiplies,
+// VNNI, wasm `dot_i16x8_s`), so each must match the scalar kernel here too.
 wasm_test! {
-fn full_range_matches_only_on_exact_backends() {
+fn full_range_matches_on_every_backend() {
     // Vocab-scale output projection, where saturation is easy to hit, with
     // enough rows to go through every row block of the ARM kernels (3 + 1).
     let (m, k, n) = (4, 384, 32000);
@@ -287,20 +273,12 @@ fn full_range_matches_only_on_exact_backends() {
             .zip(&gem)
             .map(|(&s, &g)| (s - g).abs())
             .fold(0.0f32, f32::max);
-        eprintln!(
-            "full-range max_diff={max_diff:.3e} backend={backend} (saturates={})",
-            backend_saturates(backend)
+        eprintln!("full-range max_diff={max_diff:.3e} backend={backend}");
+        assert!(
+            max_diff <= 1e-2 + 1e-4 * scalar.iter().map(|s| s.abs()).fold(0.0, f32::max),
+            "backend {backend} diverged from scalar on full-range inputs (max_diff={max_diff})"
         );
-        if !backend_saturates(backend) {
-            // Exact backend (usdot / sdot / NEON / VNNI / scalar): must match even
-            // on adversarial data.
-            assert!(
-                max_diff <= 1e-2 + 1e-4 * scalar.iter().map(|s| s.abs()).fold(0.0, f32::max),
-                "exact backend {backend} diverged from scalar on full-range inputs (max_diff={max_diff})"
-            );
-        }
     }
-    // A saturating backend's divergence is expected and documented, not a failure.
 }
 }
 

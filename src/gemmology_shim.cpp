@@ -16,8 +16,9 @@
 //
 // Numerics follow the scalar `ops::intgemm_affine`: the callback does
 // `float(acc)*unquant + bias`, the same formula. The integer accumulation is
-// exact on every kernel but the maddubs ones (SSSE3, AVX2), which sum pairs of
-// products in a saturating int16 lane, as Firefox does on those CPUs.
+// exact on every kernel: Lingojet's own kernels on ARM, SSSE3 and AVX2 (where
+// gemmology's maddubs would saturate an int16 lane, as Firefox does on those
+// CPUs), gemmology's on VNNI.
 // `tests/gemm_parity.rs` checks each compiled kernel against the scalar one,
 // which is itself validated against the marian oracle.
 //
@@ -56,7 +57,7 @@
 //             2019): the sdot kernel below, on the NEON layout. Exact.
 //   NEON      any aarch64: gemmology's NEON kernel (widening multiplies). Exact.
 //   AVX512VNNI, AVXVNNI  x86_64 with VNNI: gemmology's vpdpbusd kernels. Exact.
-//   AVX2, SSSE3          x86_64: gemmology's maddubs kernels. Saturating.
+//   AVX2, SSSE3          x86_64: the widening kernel below. Exact.
 #if defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
 // The dotprod and NEON variants both use gemmology's NEON code, compiled with
 // different flags. Each gets its own arch type, derived from neon64 the way
@@ -117,6 +118,15 @@ using Arch = xsimd::ssse3;
 // column sums: see arm_rows.
 #if defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
 #define LINGOJET_COLUMN_SUMS
+#endif
+
+// On SSSE3 and AVX2 too the multiply is Lingojet's own kernel (x86_rows below):
+// gemmology's maddubs sums two products in a saturating int16 lane, which can
+// change a translation; this one widens both operands to int16 first, so every
+// sum is exact. The VNNI kernels are exact already and stay gemmology's.
+#if defined(LINGOJET_GEMM_AVX2) || defined(LINGOJET_GEMM_SSSE3)
+#define LINGOJET_X86_KERNEL
+#include <immintrin.h>
 #endif
 
 #ifdef LINGOJET_GEMM_THREADS
@@ -287,6 +297,106 @@ void arm_rows(const uint8_t *A, const PreparedB *h, size_t m, size_t g,
 }
 #endif
 
+#if defined(LINGOJET_X86_KERNEL)
+// The int8 register of the variant: 32 bytes on AVX2, 16 on SSSE3, the width
+// gemmology's layout blocks the inner dimension by.
+#if defined(LINGOJET_GEMM_AVX2)
+using V = __m256i;
+constexpr size_t kLanes = 32;
+inline V load(const int8_t *p) { return _mm256_loadu_si256(reinterpret_cast<const V *>(p)); }
+inline V load(const uint8_t *p) { return _mm256_loadu_si256(reinterpret_cast<const V *>(p)); }
+// 32 unsigned bytes as two registers of 16 int16 (zero-extended).
+inline void widen_unsigned(V x, V &lo, V &hi) {
+  lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(x));
+  hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(x, 1));
+}
+// 32 signed bytes as two registers of 16 int16 (sign-extended).
+inline void widen_signed(V x, V &lo, V &hi) {
+  lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x));
+  hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1));
+}
+inline V madd(V a, V b) { return _mm256_madd_epi16(a, b); }
+inline V add(V a, V b) { return _mm256_add_epi32(a, b); }
+inline V zero() { return _mm256_setzero_si256(); }
+inline int32_t total(V v) {
+  __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+  return _mm_cvtsi128_si32(s);
+}
+#else
+using V = __m128i;
+constexpr size_t kLanes = 16;
+inline V load(const int8_t *p) { return _mm_loadu_si128(reinterpret_cast<const V *>(p)); }
+inline V load(const uint8_t *p) { return _mm_loadu_si128(reinterpret_cast<const V *>(p)); }
+inline void widen_unsigned(V x, V &lo, V &hi) {
+  lo = _mm_unpacklo_epi8(x, _mm_setzero_si128());
+  hi = _mm_unpackhi_epi8(x, _mm_setzero_si128());
+}
+inline void widen_signed(V x, V &lo, V &hi) {
+  const V sign = _mm_cmpgt_epi8(_mm_setzero_si128(), x);
+  lo = _mm_unpacklo_epi8(x, sign);
+  hi = _mm_unpackhi_epi8(x, sign);
+}
+inline V madd(V a, V b) { return _mm_madd_epi16(a, b); }
+inline V add(V a, V b) { return _mm_add_epi32(a, b); }
+inline V zero() { return _mm_setzero_si128(); }
+inline int32_t total(V v) {
+  V s = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0x4E));
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+  return _mm_cvtsi128_si32(s);
+}
+#endif
+static_assert(kLanes == kRegElems, "the kernel reads gemmology's register blocks");
+
+// Rows r..r+R of A against 4 output columns (g + c0 .. g + c0 + 3): each
+// widened weight serves the R rows. A product of an unsigned and a signed byte
+// widened to int16 is at most 32640 in size, and madd adds two of them into
+// int32, so nothing saturates: the sums are the scalar kernel's. Four columns
+// at a time keep the accumulators, the widened rows and the widened weight in
+// the 16 vector registers.
+template <size_t R>
+inline void x86_block(const uint8_t *A, size_t r, const PreparedB *h, size_t g,
+                      size_t c0, float unquant, const float *bias, float *out) {
+  const size_t k = h->k, n_pad = h->n_pad, kblocks = k / kLanes;
+  const int8_t *Bg = h->data + g * k;  // the group's registers, k-block major
+  V s[R][4];
+  for (size_t i = 0; i < R; ++i)
+    for (size_t c = 0; c < 4; ++c) s[i][c] = zero();
+  for (size_t kb = 0; kb < kblocks; ++kb) {
+    V alo[R], ahi[R];
+    for (size_t i = 0; i < R; ++i)
+      widen_unsigned(load(A + (r + i) * k + kLanes * kb), alo[i], ahi[i]);
+    const int8_t *b = Bg + kb * kLanes * kColStride;
+    for (size_t c = 0; c < 4; ++c) {
+      V wlo, whi;
+      widen_signed(load(b + kLanes * (c0 + c)), wlo, whi);
+      for (size_t i = 0; i < R; ++i)
+        s[i][c] = add(s[i][c], add(madd(alo[i], wlo), madd(ahi[i], whi)));
+    }
+  }
+  for (size_t i = 0; i < R; ++i) {
+    for (size_t c = 0; c < 4; ++c) {
+      const size_t j = g + c0 + c;
+      // float(acc) * unquant + bias, two statements: no fused multiply-add.
+      const float scaled = static_cast<float>(total(s[i][c])) * unquant;
+      out[(r + i) * n_pad + j] = scaled + bias[j];
+    }
+  }
+}
+
+// Every row of A against the group of 8 output columns starting at g, two rows
+// at a time, then the remainder.
+void x86_rows(const uint8_t *A, const PreparedB *h, size_t m, size_t g,
+              float unquant, const float *bias, float *out) {
+  for (size_t c0 = 0; c0 < kColStride; c0 += 4) {
+    size_t r = 0;
+    for (; r + 2 <= m; r += 2) x86_block<2>(A, r, h, g, c0, unquant, bias, out);
+    if (r < m) x86_block<1>(A, r, h, g, c0, unquant, bias, out);
+  }
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -402,8 +512,12 @@ void LJ_FN(gemmology_multiply)(void *handle, const uint8_t *a, size_t m, float u
 
   float *out_al = static_cast<float *>(aligned(m * n_pad * sizeof(float)));
 
+#if defined(LINGOJET_ARM_KERNEL) || defined(LINGOJET_X86_KERNEL)
 #if defined(LINGOJET_ARM_KERNEL)
   auto group = [&](size_t g) { arm_rows(a_al, h, m, g, unquant, bias_al, out_al); };
+#else
+  auto group = [&](size_t g) { x86_rows(a_al, h, m, g, unquant, bias_al, out_al); };
+#endif
 #ifdef LINGOJET_GEMM_THREADS
   if (lingojet_gemm_pool_size() > 1 && m * k * n_pad >= kParallelMinWork) {
     PoolEngine{}(0, n_pad, kColStride, group);

@@ -67,10 +67,10 @@ One build carries a kernel per instruction set (2 to 3 KB of code each) and uses
 | Any 64-bit ARM | `arm64+neon` | exact |
 | x86-64 with AVX-512 VNNI | `avx512vnni+avx512bw` | exact |
 | x86-64 with AVX-VNNI | `avxvnni` | exact |
-| x86-64 with AVX2 | `avx2` | int16 saturation on extreme values, as in Firefox |
-| Any x86-64 since 2006 (SSSE3) | `ssse3` | int16 saturation on extreme values, as in Firefox |
+| x86-64 with AVX2 | `avx2` | exact |
+| Any x86-64 since 2006 (SSSE3) | `ssse3` | exact |
 
-"Exact" means the same integer sums as the scalar kernel: `tests/gemm_parity.rs` checks every kernel the CPU runs against it, on adversarial inputs too. The ARM kernels are Lingojet's own, on gemmology's weight layout: they compute three rows per loaded weight register.
+"Exact" means the same integer sums as the scalar kernel, so the same translation on every CPU: `tests/gemm_parity.rs` checks every kernel the CPU runs against it, on adversarial inputs too. The ARM, AVX2 and SSSE3 kernels are Lingojet's own, on gemmology's weight layout: the ARM ones compute three rows per loaded weight register, the x86 ones two, and the x86 ones widen bytes to 16 bits before multiplying, where gemmology's (and Firefox's) sum two products in a 16-bit lane that saturates on extreme values.
 
 Measured on an Apple M2 Pro, which runs all the ARM kernels (English to French, 140 sentences, 1,692 words, `examples/kernel_bench.rs`, December 2026). Every kernel produced the same translation, byte for byte.
 
