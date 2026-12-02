@@ -37,7 +37,7 @@ jobs:
     env:
       # The ARM kernels do not build against Microsoft's ARM64 headers yet
       # (see build.rs): Windows on ARM runs the scalar kernel.
-      LINGOJET_REQUIRE_SIMD: ${{ matrix.os == 'windows-11-arm' && '' || '1' }}
+      LINGOJET_REQUIRE_SIMD: ${{ matrix.os != 'windows-11-arm' && '1' || '' }}
     defaults:
       run:
         shell: bash
