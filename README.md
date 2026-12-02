@@ -9,7 +9,7 @@ Lingojet is a neural machine translation engine written in Rust. It runs the com
 - **Fast.** Sentences are translated in parallel across the cores of the machine. On an Apple M2 Pro, a 13-sentence email takes **0.03 s** and a 130-sentence one **0.23 s** (measured, English to French, model already loaded).
 - **Light.** The engine adds about **0.6 MB** to an application. A model loads in 15 to 50 ms and is memory-mapped, not copied.
 - **Private.** Text is translated on the device. Nothing is sent anywhere.
-- **Portable.** Pure Rust, with a SIMD kernel for Apple silicon (i8mm) and x86-64 (AVX2), a portable fallback everywhere else, and a WebAssembly build.
+- **Portable.** Pure Rust, with SIMD kernels for every 64-bit ARM and x86 CPU, picked at startup (see [CPU kernels](#cpu-kernels)), a portable fallback everywhere else, and a WebAssembly build.
 - **Free.** MPL 2.0: usable in closed and open products alike.
 
 | Same email, same model, same Mac | Time |
@@ -56,6 +56,31 @@ Two languages other than English are translated through English: chain two engin
 | `net` | Built-in HTTPS client for `download` |
 | `portable` | Scalar kernel only, no C++ toolchain |
 
+## CPU kernels
+
+One build carries a kernel per instruction set (2 to 3 KB of code each) and uses the fastest one the CPU runs, chosen once at startup. `gemm::backend()` names it; `LINGOJET_KERNEL` forces another one (`scalar` included), to compare them.
+
+| CPU | Kernel | Result |
+| --- | --- | --- |
+| ARM with i8mm: Apple M2 and later, A15 and later, recent Android | `i8mm+neon64` (usdot) | exact |
+| ARM with dotprod: Apple M1, A13, A14, most Android since 2019 | `dotprod+neon64` (sdot) | exact |
+| Any 64-bit ARM | `arm64+neon` | exact |
+| x86-64 with AVX-512 VNNI | `avx512vnni+avx512bw` | exact |
+| x86-64 with AVX-VNNI | `avxvnni` | exact |
+| x86-64 with AVX2 | `avx2` | int16 saturation on extreme values, as in Firefox |
+| Any x86-64 since 2006 (SSSE3) | `ssse3` | int16 saturation on extreme values, as in Firefox |
+
+"Exact" means the same integer sums as the scalar kernel: `tests/gemm_parity.rs` checks every kernel the CPU runs against it, on adversarial inputs too. The ARM kernels are Lingojet's own, on gemmology's weight layout: they compute three rows per loaded weight register.
+
+Measured on an Apple M2 Pro, which runs all the ARM kernels (English to French, 140 sentences, 1,692 words, `examples/kernel_bench.rs`, December 2026). Every kernel produced the same translation, byte for byte.
+
+| Kernel | 1 core | 8 cores |
+| --- | ---: | ---: |
+| `i8mm+neon64` | 2,448 words/s | 4,499 words/s |
+| `dotprod+neon64` | 2,302 words/s | 4,508 words/s |
+| `arm64+neon` | 955 words/s | 3,215 words/s |
+| scalar | 812 words/s | 2,535 words/s |
+
 ## Models
 
 Lingojet runs Marian int8 models in the format Firefox Translations ships. Models are not part of this repository. Host the files you depend on yourself rather than relying on Firefox's own servers, which are provisioned for Firefox.
@@ -85,6 +110,7 @@ Lingojet aims to be the translation engine you can drop anywhere. Contributions 
 - **Mobile**: Swift and Kotlin bindings for iOS and Android.
 - **Windows and Linux** desktop builds and packaging.
 - **GPU and neural engines**: Metal, Apple Neural Engine, Vulkan.
+- **x86 kernels** computing several rows per weight load, as the ARM ones do, measured on real AVX2 and VNNI CPUs.
 - **HTML-aware translation** that keeps markup intact.
 - **Smaller, faster models**: distillation and quantization recipes.
 - **Benchmarks** on more hardware and language pairs.
