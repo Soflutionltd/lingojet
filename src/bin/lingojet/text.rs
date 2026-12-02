@@ -44,6 +44,11 @@ pub fn translate(args: &[String]) -> Result<(), String> {
     let (mut html, mut threads) = (false, 0usize);
     let mut words: Vec<String> = Vec::new();
     while let Some(arg) = rest.next() {
+        // After `--`, everything is text, even what starts with `--`.
+        if arg == "--" {
+            words.extend(rest.by_ref().cloned());
+            break;
+        }
         let mut value = |name: &str| {
             rest.next()
                 .cloned()
