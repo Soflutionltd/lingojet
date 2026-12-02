@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="fr">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Démonstration de Lingojet</title>
+	<style>body { font: 17px/1.6 system-ui, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1rem; }</style>
+</head>
+<body>
+	<h1>Bienvenue sur <strong>MonApp</strong></h1>
+	<p>Lisez <a href="#conditions">nos conditions générales</a> avant de vous inscrire. Cela ne prend qu'une minute.</p>
+	<p>Installez l'outil avec <code>npm install monapp</code>, puis lancez-le depuis le <em>terminal</em>.</p>
+	<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Le logo de notre entreprise" width="1" height="1">
+	<form><input type="email" placeholder="Votre adresse e-mail"> <input type="submit" value="Envoyer"></form>
+	<ul id="comments"><li>Super produit, je le recommande.</li></ul>
+	<button id="add" type="button">Ajouter un commentaire</button>
+	<script>
+		document.getElementById('add').addEventListener('click', () => {
+			const item = document.createElement('li');
+			item.textContent = 'Merci pour votre aide, tout fonctionne parfaitement.';
+			document.getElementById('comments').append(item);
+		});
+	</script>
+	<script type="module" src="../src/page.js" data-lingojet data-from="fr" data-to="en" data-files="/demo/mirror"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+{
+	"name": "lingojet",
+	"version": "0.1.0",
+	"description": "Translate text and web pages in the browser, on the visitor's device: private, free, no API key. WebAssembly, in a Web Worker.",
+	"type": "module",
+	"exports": {
+		".": {
+			"types": "./src/index.d.ts",
+			"default": "./src/index.js"
+		},
+		"./page": {
+			"types": "./src/index.d.ts",
+			"default": "./src/page.js"
+		}
+	},
+	"files": ["src", "wasm/lingojet.js", "wasm/lingojet_bg.wasm", "README.md"],
+	"sideEffects": ["./src/page.js"],
+	"license": "MPL-2.0",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Soflutionltd/lingojet.git",
+		"directory": "packages/lingojet"
+	},
+	"keywords": ["translation", "machine-translation", "i18n", "webassembly", "offline", "privacy"],
+	"scripts": {
+		"build": "./build.sh",
+		"prepack": "./build.sh"
+	}
+}

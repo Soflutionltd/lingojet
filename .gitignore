@@ -4,3 +4,5 @@
 !tests/fixtures/**
 /models
 node_modules/
+/packages/lingojet/wasm/
+/packages/lingojet/demo/mirror/

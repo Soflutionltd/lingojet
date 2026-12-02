@@ -1,0 +1,138 @@
+// The Web Worker that downloads the models, keeps them in the browser's
+// cache, and translates: the page never waits on it.
+//
+// Messages in:  { id, type: 'load', from, to, recordsUrl?, filesUrl? }
+//               { id, type: 'translateTexts', texts }
+//               { id, type: 'translateHtml', fragments }
+//               { id, type: 'rules' }
+// Messages out: { id, ok: true, result } | { id, ok: false, error }
+//               { type: 'progress', file, loaded, total }
+
+import init, {
+	Translator,
+	decompress,
+	htmlRules,
+	kernel,
+	modelPlan,
+	remoteRecordsUrl
+} from '../wasm/lingojet.js';
+
+const CACHE = 'lingojet-models-v1';
+// Where Mozilla serves the model files. Its server refuses Chrome (HTTP 406),
+// so a site serves them from a mirror of its own: `filesUrl`.
+const MOZILLA_FILES = 'https://firefox-settings-attachments.cdn.mozilla.net';
+const ready = init();
+/** @type {Translator | null} */
+let translator = null;
+
+/** The cache, where the browser has one (secure pages). */
+async function openCache() {
+	return typeof caches === 'undefined' ? null : caches.open(CACHE);
+}
+
+/** Mozilla's model list: from the network, or the cached copy offline. */
+async function records(url) {
+	const cache = await openCache();
+	try {
+		const response = await fetch(url);
+		if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+		await cache?.put(url, response.clone());
+		return await response.text();
+	} catch (error) {
+		const cached = await cache?.match(url);
+		if (cached) return cached.text();
+		throw error;
+	}
+}
+
+/** A model file, downloaded once: its address names one version only. */
+async function file(spec, progress) {
+	const cache = await openCache();
+	let response = await cache?.match(spec.url);
+	const fromCache = Boolean(response);
+	if (!response) {
+		response = await fetch(spec.url);
+		if (!response.ok) throw new Error(`${spec.url}: HTTP ${response.status}`);
+	}
+	const total = Number(response.headers.get('content-length')) || 0;
+	const reader = response.clone().body?.getReader();
+	const parts = [];
+	let loaded = 0;
+	if (reader) {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			parts.push(value);
+			loaded += value.length;
+			progress(spec.name, loaded, total);
+		}
+	}
+	const compressed = new Uint8Array(loaded);
+	let at = 0;
+	for (const part of parts) {
+		compressed.set(part, at);
+		at += part.length;
+	}
+	let bytes;
+	try {
+		bytes = decompress(compressed, spec.sha256 ?? undefined);
+	} catch (error) {
+		await cache?.delete(spec.url);
+		throw error;
+	}
+	if (!fromCache) await cache?.put(spec.url, response);
+	return bytes;
+}
+
+async function load(message) {
+	await ready;
+	const plan = JSON.parse(modelPlan(await records(message.recordsUrl ?? remoteRecordsUrl()), message.from, message.to));
+	if (message.filesUrl) {
+		const mirror = String(message.filesUrl).replace(/\/+$/, '');
+		for (const leg of plan.legs) {
+			for (const spec of [leg.model, leg.srcVocab, leg.trgVocab]) spec.url = spec.url.replace(MOZILLA_FILES, mirror);
+		}
+	}
+	const progress = (file, loaded, total) => postMessage({ type: 'progress', file, loaded, total });
+	const legs = [];
+	for (const leg of plan.legs) {
+		const model = await file(leg.model, progress);
+		const srcVocab = await file(leg.srcVocab, progress);
+		const trgVocab = leg.trgVocab.url === leg.srcVocab.url ? srcVocab : await file(leg.trgVocab, progress);
+		legs.push(new Translator(model, srcVocab, trgVocab));
+	}
+	translator?.free();
+	translator = legs.length === 1 ? legs[0] : Translator.pivot(legs[0], legs[1], plan.pivot);
+	return { kernel: kernel(), pivot: plan.pivot };
+}
+
+function loaded() {
+	if (!translator) throw new Error('no language loaded');
+	return translator;
+}
+
+addEventListener('message', async ({ data }) => {
+	try {
+		let result;
+		switch (data.type) {
+			case 'load':
+				result = await load(data);
+				break;
+			case 'translateTexts':
+				result = loaded().translateTexts(data.texts);
+				break;
+			case 'translateHtml':
+				result = loaded().translateHtml(data.fragments);
+				break;
+			case 'rules':
+				await ready;
+				result = JSON.parse(htmlRules());
+				break;
+			default:
+				throw new Error(`unknown message ${data.type}`);
+		}
+		postMessage({ id: data.id, ok: true, result });
+	} catch (error) {
+		postMessage({ id: data.id, ok: false, error: String(error?.message ?? error) });
+	}
+});
