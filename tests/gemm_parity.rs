@@ -338,3 +338,14 @@ fn rejects_k_not_multiple_of_register_width() {
     assert!(PreparedB::new(&[0i8; 3 * 24], 3, 24).is_none());
 }
 }
+
+// No inner dimension (`k = 0`, a multiple of every register width): the wasm
+// kernels prepare such a weight, and each output is its bias.
+#[cfg(target_arch = "wasm32")]
+wasm_test! {
+fn empty_inner_dimension_gives_the_bias() {
+    let bias = [1.5f32, -2.0, 0.25];
+    let prepared = PreparedB::new(&[], 3, 0).expect("k = 0 is a multiple of 16");
+    assert_eq!(prepared.matmul(&[], 2, 0.5, &bias), [bias, bias].concat());
+}
+}

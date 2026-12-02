@@ -600,6 +600,10 @@ mod imp {
         /// `k` high halves (`a >> 1`), then its `k` low bits (`a & 1`).
         fn prepare(&mut self, a: &[u8], k: usize) -> &[u8] {
             self.split.clear();
+            // `k == 0` (no inner dimension) leaves nothing to split: the sums are 0.
+            if k == 0 {
+                return &self.split;
+            }
             for row in a.chunks_exact(k) {
                 self.split.extend(row.iter().map(|&v| v >> 1));
                 self.split.extend(row.iter().map(|&v| v & 1));
