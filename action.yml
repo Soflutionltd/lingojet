@@ -1,12 +1,12 @@
 name: Lingojet site translation
-description: Translate a built website into other languages, on the runner, with Lingojet (no API, no key).
+description: Translate a website into other languages, on the runner, with Lingojet (no API, no key), a built one or a live one from its address.
 branding:
   icon: globe
   color: blue
 
 inputs:
   dir:
-    description: The built site (dist, build, public...).
+    description: The built site (dist, build, public...), or the address of a live site (https://example.com), whatever made it.
     required: true
   from:
     description: The language the site is written in (fr, en, de...).
@@ -23,9 +23,25 @@ inputs:
     required: false
     default: /
   memory:
-    description: The translation memory and corrections folder; commit it to translate only what changed.
+    description: The translation memory and corrections folder; kept between runs in the Actions cache, so that only what changed is translated.
     required: false
     default: .lingojet
+  out:
+    description: A live site only, where the translated copies go (out/<lang>/, each to serve at its target address).
+    required: false
+    default: lingojet-site
+  target:
+    description: A live site only, the address of a copy, {lang} standing for its language (default https://{lang}.<the site's host>).
+    required: false
+    default: ""
+  switch-style:
+    description: The language switch shows names, flags or both; none turns the switch and the redirect off.
+    required: false
+    default: names
+  max-pages:
+    description: A live site only, pages read at most.
+    required: false
+    default: "2000"
 
 runs:
   using: composite
@@ -68,6 +84,13 @@ runs:
         key: lingojet-models-${{ runner.os }}-${{ steps.version.outputs.models }}
         restore-keys: lingojet-models-${{ runner.os }}-
 
+    - name: Keep the translation memory between runs
+      uses: actions/cache@v4
+      with:
+        path: ${{ inputs.memory }}
+        key: lingojet-memory-${{ github.repository }}-${{ steps.version.outputs.models }}-${{ github.run_id }}
+        restore-keys: lingojet-memory-${{ github.repository }}-${{ steps.version.outputs.models }}-
+
     - name: Translate
       shell: bash
       env:
@@ -77,7 +100,17 @@ runs:
         LINGOJET_SITE_URL: ${{ inputs.site-url }}
         LINGOJET_BASE: ${{ inputs.base }}
         LINGOJET_MEMORY: ${{ inputs.memory }}
+        LINGOJET_OUT: ${{ inputs.out }}
+        LINGOJET_TARGET: ${{ inputs.target }}
+        LINGOJET_SWITCH: ${{ inputs.switch-style }}
+        LINGOJET_MAX_PAGES: ${{ inputs.max-pages }}
       run: |
         args=(site "$LINGOJET_DIR" --from "$LINGOJET_FROM" --to "$LINGOJET_TO" --base "$LINGOJET_BASE" --memory "$LINGOJET_MEMORY")
         if [ -n "$LINGOJET_SITE_URL" ]; then args+=(--site-url "$LINGOJET_SITE_URL"); fi
+        case "$LINGOJET_DIR" in
+          http://*|https://*)
+            args+=(--out "$LINGOJET_OUT" --max-pages "$LINGOJET_MAX_PAGES")
+            if [ -n "$LINGOJET_TARGET" ]; then args+=(--target "$LINGOJET_TARGET"); fi ;;
+        esac
+        if [ "$LINGOJET_SWITCH" = none ]; then args+=(--no-switch); else args+=(--switch-style "$LINGOJET_SWITCH"); fi
         "${{ steps.version.outputs.bin }}/bin/lingojet" "${args[@]}"
