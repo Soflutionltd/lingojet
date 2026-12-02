@@ -35,6 +35,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 #include "gemmology.h"
 
@@ -154,12 +157,24 @@ constexpr size_t kRegElems = xsimd::batch<int8_t, Arch>::size;
 
 inline size_t round_up(size_t x, size_t m) { return (x + m - 1) / m * m; }
 
-// Aligned allocation sized for SIMD stores. std::aligned_alloc requires the
-// size to be a multiple of the alignment, so round it up; never return null for
-// a zero request.
+// Aligned allocation sized for SIMD stores, freed with aligned_free. The size
+// is rounded up to the alignment (std::aligned_alloc requires it); a zero
+// request still gets a block. Microsoft's C library has no aligned_alloc.
 inline void *aligned(size_t bytes) {
   size_t n = round_up(bytes ? bytes : 1, 64);
+#if defined(_WIN32)
+  return _aligned_malloc(n, 64);
+#else
   return std::aligned_alloc(64, n);
+#endif
+}
+
+inline void aligned_free(void *block) {
+#if defined(_WIN32)
+  _aligned_free(block);
+#else
+  aligned_free(block);
+#endif
 }
 
 struct PreparedB {
@@ -432,7 +447,7 @@ void *LJ_FN(gemmology_prepare_b)(const int8_t *b_transposed, size_t n, size_t k)
   }
   bytes += n_pad * sizeof(int32_t);
 #endif
-  std::free(src);
+  aligned_free(src);
 
   g_prepared_bytes.fetch_add(bytes, std::memory_order_relaxed);
   return h;
@@ -444,10 +459,10 @@ void LJ_FN(gemmology_free_b)(void *handle) {
   size_t bytes = h->n_pad * h->k;
 #if defined(LINGOJET_COLUMN_SUMS)
   bytes += h->n_pad * sizeof(int32_t);
-  std::free(h->col_sum128);
+  aligned_free(h->col_sum128);
 #endif
   g_prepared_bytes.fetch_sub(bytes, std::memory_order_relaxed);
-  std::free(h->data);
+  aligned_free(h->data);
   delete h;
 }
 
@@ -549,9 +564,9 @@ void LJ_FN(gemmology_multiply)(void *handle, const uint8_t *a, size_t m, float u
   for (size_t r = 0; r < m; ++r)
     std::memcpy(out + r * n, out_al + r * n_pad, n * sizeof(float));
 
-  std::free(a_al);
-  std::free(bias_al);
-  std::free(out_al);
+  aligned_free(a_al);
+  aligned_free(bias_al);
+  aligned_free(out_al);
 }
 
 }  // extern "C"

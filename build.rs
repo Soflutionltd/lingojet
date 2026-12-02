@@ -155,6 +155,13 @@ fn main() {
             .arg("--version")
             .output()
             .is_ok_and(|output| output.status.success());
+    // clang-cl and Microsoft's ARM64 headers both define the NEON types
+    // (arm64_neon.h against Clang's arm_neon.h), so the ARM kernels do not
+    // build there yet.
+    if msvc && arch == "aarch64" {
+        bail("the ARM kernels do not build against Microsoft's ARM64 headers yet".into());
+        return;
+    }
     if msvc && !clang_cl && !cc::Build::new().get_compiler().is_like_clang() {
         bail("the SIMD kernels need clang-cl on MSVC targets (install the LLVM tools of Visual Studio)".into());
         return;
@@ -165,6 +172,12 @@ fn main() {
         let mut build = cc::Build::new();
         if clang_cl {
             build.compiler("clang-cl");
+        }
+        if msvc {
+            // Microsoft's C++ library checks the Clang version it was released
+            // with; the clang-cl Visual Studio or the runner installs may be
+            // older. The shim uses none of what changed.
+            build.define("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", None);
         }
         build
             .cpp(true)

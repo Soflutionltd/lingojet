@@ -34,6 +34,10 @@ jobs:
           - windows-latest     # x86-64 Windows, MSVC + clang-cl
           - windows-11-arm     # aarch64 Windows, MSVC + clang-cl
     runs-on: ${{ matrix.os }}
+    env:
+      # The ARM kernels do not build against Microsoft's ARM64 headers yet
+      # (see build.rs): Windows on ARM runs the scalar kernel.
+      LINGOJET_REQUIRE_SIMD: ${{ matrix.os == 'windows-11-arm' && '' || '1' }}
     defaults:
       run:
         shell: bash
@@ -78,7 +82,7 @@ jobs:
           tr -d '\r' < kernels.txt | while read -r kernel; do
             echo "::group::LINGOJET_KERNEL=$kernel"
             # On the scalar kernel no SIMD one runs, by design.
-            require_simd=1; [ "$kernel" = scalar ] && require_simd=
+            require_simd="$LINGOJET_REQUIRE_SIMD"; [ "$kernel" = scalar ] && require_simd=
             LINGOJET_KERNEL="$kernel" LINGOJET_REQUIRE_SIMD="$require_simd" \
               cargo test --release --features fast,threads,icu-segmenter \
               --test gemm_parity --test translate --test batched_decode --test batched_encode \
