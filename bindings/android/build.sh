@@ -28,7 +28,10 @@ cp "$generated/com/soflution/lingojet/lingojet_ffi.kt" "$sources/Lingojet.kt"
 : "${ANDROID_NDK_HOME:=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/ndk/30.0.16248370}"
 export ANDROID_NDK_HOME
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android >/dev/null
-cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 build -p lingojet-ffi --lib --release
+cargo ndk --platform 24 -t arm64-v8a -t x86_64 build -p lingojet-ffi --lib --release
+# 32-bit ARM has no SIMD kernel yet (the scalar one runs): exempt from
+# LINGOJET_REQUIRE_SIMD, which still holds for arm64-v8a and x86_64.
+LINGOJET_REQUIRE_SIMD= cargo ndk --platform 24 -t armeabi-v7a build -p lingojet-ffi --lib --release
 # Only the bindings' library: cargo-ndk's -o would also copy the engine's own C library.
 jni="$android/lingojet/src/main/jniLibs"
 rm -rf "$jni"
