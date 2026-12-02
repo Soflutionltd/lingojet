@@ -6,3 +6,6 @@
 node_modules/
 /packages/lingojet/wasm/
 /packages/lingojet/demo/mirror/
+/bindings/apple/LingojetFFI.xcframework/
+/.build/
+/.swiftpm/

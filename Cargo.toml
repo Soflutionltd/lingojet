@@ -9,6 +9,11 @@ readme = "README.md"
 keywords = ["translation", "machine-translation", "nlp", "inference", "offline"]
 categories = ["text-processing", "science"]
 
+[workspace]
+# The Swift and Kotlin bindings (UniFFI) live in their own crate, so the engine
+# keeps no UniFFI dependency.
+members = [".", "bindings/lingojet-ffi"]
+
 [lib]
 name = "lingojet"
 path = "src/lib.rs"

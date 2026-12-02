@@ -1,0 +1,8 @@
+[bindings.swift]
+module_name = "Lingojet"
+ffi_module_name = "LingojetFFI"
+ffi_module_filename = "LingojetFFI"
+
+[bindings.kotlin]
+package_name = "com.soflution.lingojet"
+cdylib_name = "lingojet_ffi"
