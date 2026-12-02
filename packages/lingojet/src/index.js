@@ -178,15 +178,22 @@ export async function createTranslator(options) {
 					pump();
 				},
 				(error) => {
-					job.fail(error);
 					if (!worker.gone()) {
 						// This job failed, the worker still works.
+						job.fail(error);
 						idle.push(worker);
 						pump();
 						return;
 					}
+					// The worker broke (now or while idle): the job goes to another, if any is left.
 					pool.splice(pool.indexOf(worker), 1);
-					if (pool.length === 0 && starting.size === 0) fail(error);
+					if (pool.length === 0 && starting.size === 0) {
+						job.fail(error);
+						fail(error);
+						return;
+					}
+					queue.unshift(job);
+					pump();
 				}
 			);
 		}
