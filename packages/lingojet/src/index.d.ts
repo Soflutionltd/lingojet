@@ -27,7 +27,13 @@ export interface TranslatorOptions {
 	 * (https://lingojet-models.soflution.com): a copy with the same paths.
 	 */
 	filesUrl?: string;
-	/** A worker running `lingojet/src/worker.js`, if you start it yourself. */
+	/**
+	 * How many workers translate, each on a CPU core and with its own copy of
+	 * the models (about 85 MB, 160 MB through a pivot). Defaults to one per
+	 * spare core, up to 4.
+	 */
+	workers?: number;
+	/** A worker running `lingojet/src/worker.js`, if you start it yourself: the only one then. */
 	worker?: Worker;
 }
 
@@ -44,7 +50,7 @@ export interface Translator {
 	translateHtml(fragments: string[]): Promise<string[]>;
 	/** The HTML rules the page translation follows. */
 	rules(): Promise<Record<string, string[]>>;
-	/** Stop the worker and free the models. */
+	/** Stop the workers and free the models. */
 	dispose(): void;
 }
 

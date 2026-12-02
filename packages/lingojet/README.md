@@ -1,6 +1,6 @@
 # lingojet
 
-Translate text and web pages in the browser, on the visitor's device: private (nothing leaves the device), free, no API key, offline once a language is loaded. The [Lingojet](https://github.com/Soflutionltd/lingojet) engine compiled to WebAssembly with SIMD, running in a Web Worker so the page never waits.
+Translate text and web pages in the browser, on the visitor's device: private (nothing leaves the device), free, no API key, offline once a language is loaded. The [Lingojet](https://github.com/Soflutionltd/lingojet) engine compiled to WebAssembly with SIMD, running in Web Workers (one per spare CPU core, up to four) so the page never waits.
 
 The models are Mozilla's (Firefox Translations, 58 languages to and from English, others through English), served from Lingojet's mirror, `https://lingojet-models.soflution.com`, and kept in the browser's cache after the first download (22 to 45 MB per direction).
 
@@ -38,7 +38,9 @@ if (supported()) {
 
 ## Requirements
 
-WebAssembly SIMD: Chrome 91, Firefox 89, Safari 16.4 or later (`supported()` says). Where the browser has relaxed SIMD (Chrome 114, Firefox 146 and later), a faster build runs: on one core of an Apple M2 Max, about 790 words per second in Chrome, and about 335 on the SIMD128 build.
+WebAssembly SIMD: Chrome 91, Firefox 89, Safari 16.4 or later (`supported()` says). Where the browser has relaxed SIMD (Chrome 114, Firefox 146 and later), a faster build runs: on one core of an Apple M2 Max, about 790 words per second in Chrome, and about 335 on the SIMD128 build. Four workers translate a 1,500-word page in about 0.6 s there.
+
+Each worker holds its own copy of the models: about 85 MB of memory (160 MB through a pivot, where two workers at most run by default). `createTranslator({ workers })` sets how many.
 
 ## Build and test
 

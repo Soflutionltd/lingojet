@@ -1,12 +1,17 @@
 // The Web Worker that downloads the models, keeps them in the browser's
 // cache, and translates: the page never waits on it.
 //
-// Messages in:  { id, type: 'load', from, to, recordsUrl?, filesUrl? }
+// Messages in:  { id, type: 'load', from, to, recordsUrl?, filesUrl?, share? }
+//               { id, type: 'loadBytes', legs, pivot }
 //               { id, type: 'translateTexts', texts }
 //               { id, type: 'translateHtml', fragments }
 //               { id, type: 'rules' }
 // Messages out: { id, ok: true, result } | { id, ok: false, error }
 //               { type: 'progress', file, index, count, loaded, total }
+//
+// 'load' downloads the models; with `share`, its result also carries their
+// bytes (`legs`), for 'loadBytes' to load the same models in another worker
+// without downloading them again.
 
 import init, {
 	Translator,
@@ -167,7 +172,7 @@ async function load(message) {
 		({ legs, kept } = await download(true));
 		build(legs, plan.pivot);
 	}
-	return { kernel: kernel(), pivot: plan.pivot };
+	return { kernel: kernel(), pivot: plan.pivot, legs: message.share ? legs : undefined };
 }
 
 /** Load the models from their bytes. @param {{ model: Uint8Array, srcVocab: Uint8Array, trgVocab: Uint8Array }[]} legs @param {string | null} pivot */
@@ -188,6 +193,11 @@ addEventListener('message', async ({ data }) => {
 		switch (data.type) {
 			case 'load':
 				result = await load(data);
+				break;
+			case 'loadBytes':
+				await ready;
+				build(data.legs, data.pivot);
+				result = { kernel: kernel(), pivot: data.pivot };
 				break;
 			case 'translateTexts':
 				result = loaded().translateTexts(data.texts);
