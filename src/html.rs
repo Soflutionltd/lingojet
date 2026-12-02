@@ -556,6 +556,28 @@ pub fn translate_page(translation: &Translation, html: &str, lang: &str) -> Resu
     Ok(page.html())
 }
 
+/// Translate HTML as it comes: a whole page (with `<html>`, `<body>` or a
+/// doctype) comes back a whole page, its `lang` set; a fragment (`<p>Hi</p>`)
+/// comes back a fragment, not wrapped in a page.
+pub fn translate_html(translation: &Translation, html: &str, lang: &str) -> Result<String, String> {
+    let lower = html
+        .trim_start()
+        .get(..1024)
+        .unwrap_or(html.trim_start())
+        .to_ascii_lowercase();
+    if ["<!doctype", "<html", "<head", "<body"]
+        .iter()
+        .any(|tag| lower.contains(tag))
+    {
+        return translate_page(translation, html, lang);
+    }
+    let page = translate_page(translation, html, lang)?;
+    Ok(Document::from(page.as_str())
+        .select("body")
+        .inner_html()
+        .to_string())
+}
+
 /// An inline element of a fragment.
 struct Element {
     name: String,

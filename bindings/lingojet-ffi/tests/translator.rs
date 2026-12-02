@@ -43,6 +43,10 @@ fn a_translator_translates_text_texts_and_html() {
         .expect("the HTML translates");
     assert!(html.contains(r#"<a href="/about">"#), "{html}");
     assert!(!html.contains("Read"), "{html}");
+    assert!(
+        html.starts_with("<p>"),
+        "a fragment stays a fragment: {html}"
+    );
 }
 
 #[test]

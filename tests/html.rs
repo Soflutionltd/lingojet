@@ -8,7 +8,7 @@ mod models;
 use std::collections::HashMap;
 
 use lingojet::engine::{Engine, Translation};
-use lingojet::html::{translate_fragments, translate_page, Page};
+use lingojet::html::{translate_fragments, translate_html, translate_page, Page};
 
 fn load(pair: &str, model: &str, vocab: &str) -> Option<Engine> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/models/");
@@ -321,4 +321,29 @@ fn deep_nesting_stays_fast() {
     let units = Page::parse(&html).units();
     assert_eq!(units.len(), 1);
     assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_fragment_stays_a_fragment_and_a_page_a_page() {
+    let Some(translation) = en_fr() else { return };
+    let fragment = translate_html(
+        &translation,
+        r#"<p>Read <a href="/about">our story</a>.</p><ul><li>Thank you.</li></ul>"#,
+        "fr",
+    )
+    .expect("translated");
+    assert!(fragment.starts_with("<p>"), "{fragment}");
+    assert!(
+        !fragment.contains("<html") && !fragment.contains("<body"),
+        "{fragment}"
+    );
+    assert!(fragment.contains(r#"<a href="/about">"#), "{fragment}");
+    assert!(fragment.contains("<li>"), "{fragment}");
+    let page = translate_html(
+        &translation,
+        "<html><body><p>Thank you.</p></body></html>",
+        "fr",
+    )
+    .expect("translated");
+    assert!(page.contains(r#"<html lang="fr">"#), "{page}");
 }

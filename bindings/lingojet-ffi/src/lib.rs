@@ -120,10 +120,10 @@ impl Translator {
         self.translation.translate_texts(&texts)
     }
 
-    /// An HTML page or fragment translated, its tags, links and attributes
-    /// kept in place, `lang` set to the target language.
+    /// HTML translated, its tags, links and attributes kept in place: a whole
+    /// page comes back a page (its `lang` set), a fragment a fragment.
     pub fn translate_html(&self, html: String) -> Result<String, LingojetError> {
-        Ok(lingojet::html::translate_page(
+        Ok(lingojet::html::translate_html(
             &self.translation,
             &html,
             &self.to,

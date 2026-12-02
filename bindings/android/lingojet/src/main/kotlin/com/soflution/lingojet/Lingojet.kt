@@ -949,7 +949,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_lingojet_ffi_checksum_method_translator_translate() and 0xFFFF) != 14698) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_lingojet_ffi_checksum_method_translator_translate_html() and 0xFFFF) != 63206) {
+    if ((lib.uniffi_lingojet_ffi_checksum_method_translator_translate_html() and 0xFFFF) != 26986) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_lingojet_ffi_checksum_method_translator_translate_texts() and 0xFFFF) != 23584) {
@@ -1366,8 +1366,8 @@ public interface TranslatorInterface {
     fun `translate`(`text`: kotlin.String): kotlin.String
     
     /**
-     * An HTML page or fragment translated, its tags, links and attributes
-     * kept in place, `lang` set to the target language.
+     * HTML translated, its tags, links and attributes kept in place: a whole
+     * page comes back a page (its `lang` set), a fragment a fragment.
      */
     fun `translateHtml`(`html`: kotlin.String): kotlin.String
     
@@ -1556,8 +1556,8 @@ open class Translator: Disposable, AutoCloseable, TranslatorInterface
 
     
     /**
-     * An HTML page or fragment translated, its tags, links and attributes
-     * kept in place, `lang` set to the target language.
+     * HTML translated, its tags, links and attributes kept in place: a whole
+     * page comes back a page (its `lang` set), a fragment a fragment.
      */
     @Throws(LingojetException::class)override fun `translateHtml`(`html`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(

@@ -615,8 +615,8 @@ public protocol TranslatorProtocol: AnyObject, Sendable {
     func translate(text: String)  -> String
     
     /**
-     * An HTML page or fragment translated, its tags, links and attributes
-     * kept in place, `lang` set to the target language.
+     * HTML translated, its tags, links and attributes kept in place: a whole
+     * page comes back a page (its `lang` set), a fragment a fragment.
      */
     func translateHtml(html: String) throws  -> String
     
@@ -769,8 +769,8 @@ open func translate(text: String) -> String  {
 }
     
     /**
-     * An HTML page or fragment translated, its tags, links and attributes
-     * kept in place, `lang` set to the target language.
+     * HTML translated, its tags, links and attributes kept in place: a whole
+     * page comes back a page (its `lang` set), a fragment a fragment.
      */
 open func translateHtml(html: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeLingojetError_lift) {
@@ -1136,7 +1136,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lingojet_ffi_checksum_method_translator_translate() != 14698) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_lingojet_ffi_checksum_method_translator_translate_html() != 63206) {
+    if (uniffi_lingojet_ffi_checksum_method_translator_translate_html() != 26986) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lingojet_ffi_checksum_method_translator_translate_texts() != 23584) {
