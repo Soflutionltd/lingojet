@@ -381,6 +381,58 @@ impl Engine {
         }
     }
 
+    /// Translate several texts of any length, the sentences of all of them
+    /// together: each text is cut into sentences by the segmenter of
+    /// [`translate_long`](Engine::translate_long), the sentences that fit the
+    /// model's window go through one [`translate_batch`](Engine::translate_batch)
+    /// (spread across cores under the `threads` feature), a longer one is wrapped
+    /// as `translate_long` does, and each text is put back together with its own
+    /// spacing. The output is `translate_long`'s, text by text; only the time
+    /// differs.
+    pub fn translate_texts(&self, texts: &[&str]) -> Vec<String> {
+        #[cfg(feature = "icu-segmenter")]
+        let segmenter = crate::segment::IcuSegmenter::new();
+        #[cfg(not(feature = "icu-segmenter"))]
+        let segmenter = crate::segment::BasicSegmenter;
+        let spans: Vec<Vec<crate::segment::Span>> = texts
+            .iter()
+            .map(|text| crate::segment::Segmenter::sentences(&segmenter, text))
+            .collect();
+        let sentences: Vec<&str> = texts
+            .iter()
+            .zip(&spans)
+            .flat_map(|(text, spans)| spans.iter().map(move |span| span.of(text)))
+            .collect();
+        let fits: Vec<bool> = sentences
+            .iter()
+            .map(|sentence| {
+                self.src_vocab.encode(sentence).len() <= crate::segment::MAX_SOURCE_TOKENS
+            })
+            .collect();
+        let batch: Vec<&str> = sentences
+            .iter()
+            .zip(&fits)
+            .filter(|(_, fits)| **fits)
+            .map(|(sentence, _)| *sentence)
+            .collect();
+        let mut batched = self.translate_batch(&batch).into_iter();
+        let mut translated = sentences.iter().zip(&fits).map(|(sentence, fits)| {
+            if *fits {
+                batched.next().unwrap_or_default()
+            } else {
+                self.translate_within_window(sentence)
+            }
+        });
+        texts
+            .iter()
+            .zip(&spans)
+            .map(|(text, spans)| {
+                let outputs: Vec<String> = translated.by_ref().take(spans.len()).collect();
+                crate::segment::reassemble(text, spans, &outputs)
+            })
+            .collect()
+    }
+
     /// Translate one sentence assumed to be a single unit. If it fits the context
     /// window it is translated whole (identical to [`translate`](Engine::translate));
     /// otherwise it is hard-wrapped into window-sized token slices whose

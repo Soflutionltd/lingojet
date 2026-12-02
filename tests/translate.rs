@@ -267,6 +267,32 @@ fn segmented_translates_full_paragraph() {
     );
 }
 
+/// `translate_texts` batches the sentences of several texts, and must give, text
+/// by text, exactly what `translate_long` gives: spacing, a blank text, and a
+/// sentence too long for the window included.
+#[test]
+fn translate_texts_matches_translate_long() {
+    let Some(engine) = engine() else { return };
+    let long_sentence = "word ".repeat(200);
+    let texts = [
+        "Hello world. How are you today?\n\nThe meeting is at ten.",
+        "",
+        "   ",
+        "A single sentence without a full stop",
+        long_sentence.as_str(),
+        "The weather today is remarkably pleasant. My brother traveled to Japan last summer.",
+    ];
+    let batched = engine.translate_texts(&texts);
+    assert_eq!(batched.len(), texts.len());
+    for (text, out) in texts.iter().zip(&batched) {
+        assert_eq!(
+            out,
+            &engine.translate_long(text),
+            "translate_texts({text:?})"
+        );
+    }
+}
+
 /// The icu segmenter drives the same fix end to end via `translate_long`.
 #[cfg(feature = "icu-segmenter")]
 #[test]
