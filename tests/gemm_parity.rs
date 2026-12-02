@@ -110,10 +110,10 @@ fn check_on(kernel: Option<&str>, m: usize, k: usize, n: usize, seed: u64) -> bo
     for (i, (&s, &g)) in scalar.iter().zip(&gem).enumerate() {
         let d = (s - g).abs();
         max_diff = max_diff.max(d);
-        // Same integer accumulation and same unquant+bias formula → essentially
-        // exact; allow a hair for f32 reassociation.
+        // Same integer sums and the same `float(acc) * unquant + bias`, rounded
+        // the same way: bit for bit. A fused multiply-add in a kernel would show.
         assert!(
-            d <= 1e-2 + 1e-4 * s.abs(),
+            s.to_bits() == g.to_bits(),
             "value mismatch m={m} k={k} n={n} idx={i} kernel={}: scalar={s} gemmology={g} diff={d}",
             prepared.kernel()
         );
@@ -274,8 +274,9 @@ fn full_range_matches_on_every_backend() {
             .map(|(&s, &g)| (s - g).abs())
             .fold(0.0f32, f32::max);
         eprintln!("full-range max_diff={max_diff:.3e} backend={backend}");
+        let identical = scalar.iter().zip(&gem).all(|(s, g)| s.to_bits() == g.to_bits());
         assert!(
-            max_diff <= 1e-2 + 1e-4 * scalar.iter().map(|s| s.abs()).fold(0.0, f32::max),
+            identical,
             "backend {backend} diverged from scalar on full-range inputs (max_diff={max_diff})"
         );
     }

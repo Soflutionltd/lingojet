@@ -190,6 +190,10 @@ fn main() {
         if arch == "aarch64" && compiler.is_like_clang() {
             build.flag(flag_for("-mcpu=generic"));
         }
+        // float(acc) * unquant + bias, rounded twice as the scalar kernel does:
+        // GCC would otherwise fuse it into one multiply-add, which rounds once
+        // and can flip a near-tie word of a translation.
+        build.flag(flag_for("-ffp-contract=off"));
         for flag in *flags {
             build.flag(flag_for(flag));
         }
