@@ -143,6 +143,17 @@ jobs:
           grep -q '"from": "en"' site/.lingojet/memory.json
           grep -q 'lingojet-switch.js' site/dist/fr/index.html
           test -f site/dist/lingojet-switch.js
+      - name: lingojet translate and models
+        shell: bash
+        run: |
+          set -x
+          cargo build --release --features cli --bin lingojet
+          lingojet=target/release/lingojet
+          "$lingojet" translate --from en --to fr "Thank you for your message." | grep -q Merci
+          printf 'Good morning.\n\nThank you.\n' | "$lingojet" translate --from en --to fr > lines.txt
+          test "$(sed -n 2p lines.txt)" = ""
+          echo '<p>Read <a href="/a">our story</a>.</p>' | "$lingojet" translate --from en --to fr --html | grep -q '^<p>.*<a href="/a">'
+          "$lingojet" models list | grep -q '^en-fr'
 
   vite-plugin:
     runs-on: ubuntu-latest
@@ -261,6 +272,70 @@ jobs:
       - name: Kotlin tests
         working-directory: bindings/android
         run: ./gradlew :lingojet:testDebugUnitTest
+
+  python:
+    name: python (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: Build the wheel and run the tests
+        working-directory: bindings/python
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet "maturin>=1.16,<2" pytest
+          .venv/bin/maturin develop --release
+          .venv/bin/python -m pytest -q tests
+
+  node:
+    name: node (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: Build and test
+        working-directory: bindings/node
+        run: |
+          npm ci
+          npm run build
+          npm test
+      - name: The generated loader and types are the ones committed
+        run: git diff --exit-code bindings/node/index.js bindings/node/index.d.ts
 
   checks:
     runs-on: ubuntu-latest
