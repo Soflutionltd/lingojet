@@ -1,0 +1,19 @@
+[package]
+name = "lingojet-node"
+version = "0.1.0"
+edition = "2021"
+description = "Node.js bindings for Lingojet (napi-rs), published as lingojet-native."
+license = "MPL-2.0"
+repository = "https://github.com/Soflutionltd/lingojet"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+lingojet = { path = "../..", features = ["fast", "threads", "icu-segmenter", "html", "net"] }
+napi = { version = "3", default-features = false, features = ["napi6"] }
+napi-derive = "3"
+
+[build-dependencies]
+napi-build = "2"

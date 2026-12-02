@@ -20,3 +20,5 @@ node_modules/
 /bindings/python/python/lingojet/*.pyd
 __pycache__/
 .pytest_cache/
+/bindings/node/node_modules/
+/bindings/node/*.node
