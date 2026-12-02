@@ -68,7 +68,11 @@ What a direction weighs, from Mozilla's registry (December 2026):
 | `tiny` | about 17 MB | 0.8 MB | 45 |
 
 - Mozilla releases one architecture per pair: `tiny` where it has no `base-memory` model (Danish, Swedish, Turkish, Hindi and others). Only en-az, en-ta, hu-en and ru-en offer both, so `tiny` is not a smaller option for French, German, Spanish or Italian.
-- The lexical shortlist (`lex.*`, 4.4 to 4.8 MB) speeds decoding up. Used to restrict the output vocabulary, it can change a word against full-vocabulary decoding; used as a draft (`greedy_speculative`), the output stays identical to full-vocabulary decoding and the shortlist only adds speed.
+- The lexical shortlist (`lex.*`, 4.4 to 4.8 MB) is an opt-in speed/quality trade, measured on en-fr (35 email-like sentences, Apple M2 Pro, one thread, December 2026):
+  - as a filter (`with_shortlist`, then `translate_batch`): 1.37x faster, but 4 sentences out of 35 change, two of them for the worse ("je vous écrirai" for "je vous écris");
+  - as a draft (`greedy_batch_speculative`): output identical to full-vocabulary decoding, but 0.81x to 0.89x the speed, so slower.
+  Without it, the output is the model's own and nothing is lost.
+- Lossless compression has little left to take. On the en-fr model (31.6 MB): gzip -9 22.4 MB (what Mozilla serves), zstd 22.5 MB, xz 22.6 MB, and the order-0 entropy of its bytes is 22.9 MB. Downloads are already compressed; a model kept zstd-compressed on disk saves about 9 MB per direction, at the cost of about 30 ms to decompress on load and of the memory map (it is then held in memory).
 - An application may download only the directions its users need. A mail client reads with `xx-en` and `en-yy` and writes with the reverse, so it can fetch the writing direction the first time it is used.
 - Quality: on Mozilla's COMET benchmark (`evaluation/comet-results.md` in mozilla/firefox-translations-models), the English to French, Spanish, German, Italian and Portuguese models score 1.2 to 2.5 % below Google Translate.
 
