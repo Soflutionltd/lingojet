@@ -1,0 +1,54 @@
+# lingojet
+
+Translate text and web pages in the browser, on the visitor's device: private (nothing leaves the device), free, no API key, offline once a language is loaded. The [Lingojet](https://github.com/Soflutionltd/lingojet) engine compiled to WebAssembly with SIMD, running in a Web Worker so the page never waits.
+
+The models are Mozilla's (Firefox Translations, 58 languages to and from English, others through English), served from Lingojet's mirror, `https://lingojet-models.soflution.com`, and kept in the browser's cache after the first download (22 to 45 MB per direction).
+
+## A page, with one line
+
+```html
+<script type="module" src="https://cdn.jsdelivr.net/npm/lingojet/src/page.js" data-lingojet data-from="fr"></script>
+```
+
+The visitor is offered the translation into their language ("Translate this page into English?", in their language); their answer is remembered. The page is translated in place, the visible part first, then the rest, then whatever the page adds later (comments, content loaded on the fly), and the original comes back with one click.
+
+| Attribute | |
+| --- | --- |
+| `data-from` | The page's language (default: `<html lang>`) |
+| `data-to` | The language to translate into (default: the visitor's) |
+| `data-auto` | Translate without asking |
+| `data-records`, `data-files` | The model list and files, if you serve your own copy |
+
+Links, bold, code and anything marked `translate="no"` keep their place. Text alone is changed in its own text node, so Svelte, React and other frameworks keep updating it; a sentence holding a link is replaced by the translated nodes.
+
+## From code
+
+```js
+import { createTranslator, supported } from 'lingojet';
+import { translatePage } from 'lingojet/page';
+
+if (supported()) {
+	const translator = await createTranslator({ from: 'fr', to: 'en', onProgress: console.log });
+	await translator.translate('Bonjour le monde.'); // "Hello world."
+	await translator.translateHtml(['Lisez <a href="/cgv">nos conditions</a>.']);
+	const page = await translatePage({ from: 'fr', to: 'en', translator });
+	page.restore(); // the original back
+}
+```
+
+## Requirements
+
+WebAssembly SIMD: Chrome 91, Firefox 89, Safari 16.4 or later (`supported()` says). One core; measured on an Apple M2 Pro, about 330 words per second, a seventh of the native engine on one core.
+
+## Build and test
+
+```bash
+./build.sh   # Rust with the wasm32-unknown-unknown target, and wasm-bindgen-cli of the crate's version
+node test/parity.mjs ../../models/enfr test/texts.txt <native translations>
+```
+
+`demo/index.html` is a page to try it on (serve this folder over HTTP).
+
+## License
+
+MPL-2.0. The models are Mozilla's, under the MPL 2.0.

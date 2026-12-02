@@ -97,6 +97,16 @@ export default defineConfig({
 
 With SvelteKit, translate the prerendered pages (`adapter-static`, or `prerender = true`). A translated page loads the next page in full instead of through the client router, which would render the original; once the app starts on it, text Svelte sets from code (the document title, values from `load`) shows in the original language.
 
+## In the browser
+
+[`lingojet`](packages/lingojet) on npm (not published yet) runs the engine in the visitor's browser, compiled to WebAssembly with SIMD, in a Web Worker: translations identical to the native ones, about 330 words per second on one core of an Apple M2 Pro. One line translates a live page, offered to the visitor in their language, including what the page adds later:
+
+```html
+<script type="module" src="https://cdn.jsdelivr.net/npm/lingojet/src/page.js" data-lingojet data-from="fr"></script>
+```
+
+The models come from Lingojet's mirror of Mozilla's, [`lingojet-models`](https://github.com/Soflutionltd/lingojet-models), served at `https://lingojet-models.soflution.com` and cached by the browser: Mozilla's own file server refuses Chrome. `cargo build --target wasm32-unknown-unknown --features wasm` with `-C target-feature=+simd128` builds the engine, `packages/lingojet/build.sh` the package.
+
 ## From C and other languages
 
 The `capi` feature builds Lingojet as a C library, the base for C++, Swift, Kotlin, Python, Node, PHP and any language with a C FFI: `cargo build --release --features capi,threads,icu-segmenter` gives a shared library (`liblingojet.so`, `.dylib`, `lingojet.dll`) and a static one (`liblingojet.a`, `lingojet.lib`), with the header [`include/lingojet.h`](include/lingojet.h).
@@ -128,6 +138,7 @@ Strings are UTF-8. A failing call returns NULL (or -1) and `lingojet_last_error(
 | `net` | Built-in HTTPS client for `download` |
 | `capi` | The C interface, shared and static libraries |
 | `html` | HTML translation that keeps the markup |
+| `wasm` | The JavaScript interface, for the browser package |
 | `cli` | The `lingojet` command (`lingojet site`), with `html`, `net`, `threads` and `icu-segmenter` |
 | `portable` | Scalar kernel only, no C++ toolchain |
 
@@ -190,7 +201,7 @@ The first command downloads the English to French, English to Russian and French
 
 Lingojet aims to be the translation engine you can drop anywhere. Contributions are welcome on:
 
-- **Browsers and the web**: an npm package on top of the WebAssembly build, a drop-in script for any website.
+- **Browsers and the web**: faster WebAssembly kernels (relaxed SIMD's int8 dot product), several cores.
 - **WordPress**: a plugin that translates pages on the visitor's device.
 - **Mobile**: Swift and Kotlin bindings for iOS and Android.
 - **Windows and Linux** desktop packaging.
