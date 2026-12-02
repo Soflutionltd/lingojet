@@ -13,8 +13,10 @@
 //!    (aarch64: i8mm, dotprod, NEON; x86_64: AVX-512 VNNI, AVX-VNNI, AVX2,
 //!    SSSE3). The fastest one the CPU runs is picked at startup, so one binary
 //!    is fast on an Apple M1 or an old PC as on the latest chips.
-//! 2. **wasm SIMD128** — a pure-Rust kernel (`core::arch::wasm32`, `dot_i16x8_s`),
-//!    when the target is `wasm32` built with `+simd128` and gemmology is not live.
+//! 2. **wasm SIMD** — a pure-Rust kernel (`core::arch::wasm32`), when the target
+//!    is `wasm32` built with `+simd128` and gemmology is not live: on relaxed
+//!    SIMD (`relaxed_dot_i8x16_i7x16`) when the build also enables
+//!    `+relaxed-simd`, on SIMD128 (`dot_i16x8_s`) otherwise.
 //! 3. **scalar stub** — otherwise; [`PreparedB::new`] always returns `None`, so
 //!    callers use [`crate::ops::intgemm_affine`].
 
@@ -344,12 +346,19 @@ mod imp {
     unsafe impl Sync for PreparedB {}
 }
 
-/// Pure-Rust wasm SIMD128 int8 kernel (`core::arch::wasm32`). A third `PreparedB`
+/// Pure-Rust wasm SIMD int8 kernel (`core::arch::wasm32`). A third `PreparedB`
 /// twin of [`crate::ops::intgemm_affine`], reached only when gemmology's FFI
 /// kernel is absent and the wasm32 target was built with `+simd128`. No C++, no
-/// emscripten. Because it accumulates products at full i32 precision (via
-/// `i32x4.dot_i16x8_s`, no int16 intermediate), it is an *exact* backend — bit-
-/// close to the scalar oracle on any input, like scalar / ARM usdot / x86 VNNI.
+/// emscripten. Two builds of it, chosen at compile time:
+/// - `+relaxed-simd`: `i32x4.relaxed_dot_i8x16_i7x16_add_s`, a 16-byte dot
+///   product in one instruction (ARM `sdot`, x86 `pmaddubsw` + `pmaddwd`);
+/// - `+simd128` only: `i32x4.dot_i16x8_s` on operands widened to i16.
+///
+/// Both are *exact*: every product is summed at i32 precision with no lane
+/// that can saturate, so the result is bit for bit the scalar oracle's on any
+/// input, like scalar / ARM usdot / x86 VNNI. Both compute a tile of output
+/// cells at a time, so each load of a weight or an activation serves several
+/// cells.
 #[cfg(all(
     not(gemmology_simd),
     target_arch = "wasm32",
@@ -364,10 +373,15 @@ mod imp {
         0
     }
 
-    /// The wasm SIMD128 kernel is live. CI's `LINGOJET_REQUIRE_SIMD` gate asserts
-    /// this is not `"scalar"` (see tests/gemm_parity.rs).
+    /// The wasm SIMD kernel of this build is live. CI's `LINGOJET_REQUIRE_SIMD`
+    /// gate asserts this is not `"scalar"`, and pins the name per build (see
+    /// tests/gemm_parity.rs).
     pub fn backend() -> &'static str {
-        "wasm-simd128"
+        if cfg!(target_feature = "relaxed-simd") {
+            "wasm-relaxed-simd"
+        } else {
+            "wasm-simd128"
+        }
     }
 
     /// Always 1 — single-threaded; wasm threads are out of scope (notes/12).
@@ -429,7 +443,7 @@ mod imp {
         /// If `b_transposed.len() != n * k`.
         pub fn new(b_transposed: &[i8], n: usize, k: usize) -> Option<PreparedB> {
             assert_eq!(b_transposed.len(), n * k, "B length must be n * k");
-            if k % LANES != 0 {
+            if !k.is_multiple_of(LANES) {
                 return None;
             }
             // No padding needed once `k % 16 == 0`, so the pack is the identity copy;
@@ -473,17 +487,57 @@ mod imp {
             assert_eq!(bias.len(), self.n, "bias length must be n");
             out.clear();
             out.resize(m * self.n, 0.0);
-            // SAFETY: this build enabled `simd128` (the module cfg), so the wasm SIMD
-            // instructions in `dot` are available. Slices are bounds-checked here and
-            // `dot` reads exactly `k` bytes from each.
-            for row in 0..m {
-                let a_row = &a[row * self.k..(row + 1) * self.k];
-                for col in 0..self.n {
-                    let b_col = &self.packed[col * self.k_padded..col * self.k_padded + self.k];
-                    let acc = unsafe { dot(a_row, b_col) };
-                    out[row * self.n + col] = unquant * acc as f32 + bias[col];
+            let (n, k) = (self.n, self.k);
+            // `k_padded == k` (see `new`): a packed row is the logical row.
+            debug_assert_eq!(self.k_padded, k);
+            SCRATCH.with_borrow_mut(|scratch| {
+                let x = scratch.prepare(a, k);
+                let w = &self.packed[..];
+                let mut sums = [[0i32; COLS]; ROWS];
+                let mut put = |row: usize,
+                               col: usize,
+                               rows: usize,
+                               cols: usize,
+                               sums: &[[i32; COLS]; ROWS]| {
+                    for (r, line) in sums.iter().enumerate().take(rows) {
+                        let base = (row + r) * n + col;
+                        for (c, &sum) in line.iter().enumerate().take(cols) {
+                            out[base + c] = unquant * sum as f32 + bias[col + c];
+                        }
+                    }
+                };
+                // Whole tiles, then the last rows and columns one at a time.
+                // SAFETY (every `tile` call): this build enabled the module's SIMD
+                // features (the module cfg), and each call names activation rows
+                // and weight rows that exist: `row + R <= m`, `col + C <= n`, with
+                // `x` holding `m` prepared rows and `w` holding `n` rows of `k`.
+                let mut row = 0;
+                while row + ROWS <= m {
+                    let mut col = 0;
+                    while col + COLS <= n {
+                        unsafe { tile::<ROWS, COLS>(x, w, k, row, col, &mut sums) };
+                        put(row, col, ROWS, COLS, &sums);
+                        col += COLS;
+                    }
+                    for col in col..n {
+                        unsafe { tile::<ROWS, 1>(x, w, k, row, col, &mut sums) };
+                        put(row, col, ROWS, 1, &sums);
+                    }
+                    row += ROWS;
                 }
-            }
+                for row in row..m {
+                    let mut col = 0;
+                    while col + COLS <= n {
+                        unsafe { tile::<1, COLS>(x, w, k, row, col, &mut sums) };
+                        put(row, col, 1, COLS, &sums);
+                        col += COLS;
+                    }
+                    for col in col..n {
+                        unsafe { tile::<1, 1>(x, w, k, row, col, &mut sums) };
+                        put(row, col, 1, 1, &sums);
+                    }
+                }
+            });
         }
 
         /// Read logical row `id` of the prepared weight back into `out` (length `k`).
@@ -501,44 +555,190 @@ mod imp {
         }
     }
 
-    /// Exact int8 dot product of a `u8` activation row and an `i8` weight column,
-    /// both length `k` (a multiple of 16). Widens each 16-byte block to two
-    /// `i16x8` halves — `a` zero-extended (it is unsigned, range 0..=254), `b`
-    /// sign-extended — then multiplies-and-pairwise-adds with `i32x4.dot_i16x8_s`,
-    /// whose four i32 lanes each hold `a0*b0 + a1*b1` formed at i32 precision. There
-    /// is no int16 accumulator to saturate (unlike x86 `maddubs`), so the result is
-    /// exactly `Σ a[i]*b[i]` — matching the scalar reference bit-for-bit.
+    /// Activation scratch, reused across GEMMs: the activation rearranged once
+    /// per GEMM for the tile (see `Scratch::prepare`).
+    #[derive(Default)]
+    struct Scratch {
+        #[cfg(target_feature = "relaxed-simd")]
+        split: Vec<u8>,
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        wide: Vec<i16>,
+    }
+
+    std::thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+    }
+
+    /// The sum of the four i32 lanes.
+    #[inline(always)]
+    fn lanes_sum(v: v128) -> i32 {
+        i32x4_extract_lane::<0>(v)
+            + i32x4_extract_lane::<1>(v)
+            + i32x4_extract_lane::<2>(v)
+            + i32x4_extract_lane::<3>(v)
+    }
+
+    // ---- relaxed SIMD ------------------------------------------------------
+    //
+    // `relaxed_dot_i8x16_i7x16_add(w, x, acc)` multiplies 16 signed bytes `w` by
+    // 16 bytes `x`, adds the products in pairs, then in fours into `acc`. Its
+    // result is only defined when every byte of `x` is in 0..=127 (an engine may
+    // read `x` as signed or unsigned), so the activation byte `a` (0..=255) goes
+    // in as two such bytes: `a = 2 * (a >> 1) + (a & 1)`. Every pair of products
+    // then stays within ±32 512, inside an i16 lane even where the engine sums
+    // pairs at i16 with saturation (x86 `pmaddubsw`): the sum is exact.
+
+    /// Output rows and columns of one tile.
+    #[cfg(target_feature = "relaxed-simd")]
+    const ROWS: usize = 2;
+    #[cfg(target_feature = "relaxed-simd")]
+    const COLS: usize = 4;
+
+    #[cfg(target_feature = "relaxed-simd")]
+    impl Scratch {
+        /// Activation row `r` of `k` bytes becomes `2k` bytes at `2k * r`: its
+        /// `k` high halves (`a >> 1`), then its `k` low bits (`a & 1`).
+        fn prepare(&mut self, a: &[u8], k: usize) -> &[u8] {
+            self.split.clear();
+            for row in a.chunks_exact(k) {
+                self.split.extend(row.iter().map(|&v| v >> 1));
+                self.split.extend(row.iter().map(|&v| v & 1));
+            }
+            &self.split
+        }
+    }
+
+    /// The `R x C` sums of the tile at (`row`, `col`) into `acc`: activation
+    /// rows `row..row + R` (split, see `Scratch::prepare`) by weight rows
+    /// `col..col + C`, over `k` (a multiple of 16).
     ///
     /// # Safety
-    /// Requires the `simd128` target feature (guaranteed by the module cfg). `a`
-    /// and `b` must both have length a multiple of 16.
-    #[target_feature(enable = "simd128")]
-    unsafe fn dot(a: &[u8], b: &[i8]) -> i32 {
-        debug_assert_eq!(a.len(), b.len());
-        debug_assert_eq!(a.len() % LANES, 0);
-        let mut acc = i32x4_splat(0);
+    /// Requires `simd128` and `relaxed-simd` (the module cfg). `R <= ROWS`,
+    /// `C <= COLS`, and `prepared` and `weights` hold those rows whole.
+    #[cfg(target_feature = "relaxed-simd")]
+    #[target_feature(enable = "simd128,relaxed-simd")]
+    unsafe fn tile<const R: usize, const C: usize>(
+        prepared: &[u8],
+        weights: &[i8],
+        k: usize,
+        row: usize,
+        col: usize,
+        acc: &mut [[i32; COLS]; ROWS],
+    ) {
+        debug_assert!(R <= ROWS && C <= COLS && k.is_multiple_of(LANES));
+        debug_assert!((row + R) * 2 * k <= prepared.len());
+        debug_assert!((col + C) * k <= weights.len());
+        let zero = i32x4_splat(0);
+        let mut high = [[zero; C]; R];
+        let mut low = [[zero; C]; R];
+        let x = prepared.as_ptr();
+        let w = weights.as_ptr();
         let mut off = 0;
-        while off < a.len() {
-            // Load 16 bytes of each operand.
-            let av = v128_load(a.as_ptr().add(off) as *const v128);
-            let bv = v128_load(b.as_ptr().add(off) as *const v128);
-            // Widen to i16x8: A is unsigned so zero-extend (values land in 0..=254,
-            // well within the non-negative i16 range); B is signed so sign-extend.
-            let a_lo = i16x8_extend_low_u8x16(av);
-            let a_hi = i16x8_extend_high_u8x16(av);
-            let b_lo = i16x8_extend_low_i8x16(bv);
-            let b_hi = i16x8_extend_high_i8x16(bv);
-            // Pairwise multiply-add straight into i32 lanes — no int16 intermediate,
-            // so nothing to saturate; the accumulation is exact.
-            acc = i32x4_add(acc, i32x4_dot_i16x8(a_lo, b_lo));
-            acc = i32x4_add(acc, i32x4_dot_i16x8(a_hi, b_hi));
+        while off < k {
+            let mut wv = [zero; C];
+            for (c, v) in wv.iter_mut().enumerate() {
+                // SAFETY: weight row `col + c < col + C` holds `k` bytes.
+                *v = unsafe { v128_load(w.add((col + c) * k + off) as *const v128) };
+            }
+            for (r, (high, low)) in high.iter_mut().zip(low.iter_mut()).enumerate() {
+                // SAFETY: split row `row + r` holds `2k` bytes.
+                let base = unsafe { x.add((row + r) * 2 * k + off) };
+                let hv = unsafe { v128_load(base as *const v128) };
+                let lv = unsafe { v128_load(base.add(k) as *const v128) };
+                for ((high, low), &w) in high.iter_mut().zip(low.iter_mut()).zip(&wv) {
+                    *high = i32x4_relaxed_dot_i8x16_i7x16_add(w, hv, *high);
+                    *low = i32x4_relaxed_dot_i8x16_i7x16_add(w, lv, *low);
+                }
+            }
             off += LANES;
         }
-        // Horizontal sum of the four i32 lanes.
-        i32x4_extract_lane::<0>(acc)
-            + i32x4_extract_lane::<1>(acc)
-            + i32x4_extract_lane::<2>(acc)
-            + i32x4_extract_lane::<3>(acc)
+        for ((acc, high), low) in acc.iter_mut().zip(&high).zip(&low) {
+            for ((acc, &high), &low) in acc.iter_mut().zip(high).zip(low) {
+                *acc = 2 * lanes_sum(high) + lanes_sum(low);
+            }
+        }
+    }
+
+    // ---- SIMD128 -----------------------------------------------------------
+    //
+    // No byte dot product in SIMD128: both operands are widened to i16 and
+    // multiplied with `dot_i16x8_s`, whose pairs are summed at i32 (no int16
+    // accumulator to saturate). The activation is widened once per GEMM, each
+    // weight block once per tile step and used by every row of the tile.
+
+    /// Output rows and columns of one tile.
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    const ROWS: usize = 4;
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    const COLS: usize = 4;
+
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    impl Scratch {
+        /// The activation widened to i16 (it is unsigned, 0..=255): row `r` is
+        /// `k` values at `k * r`.
+        fn prepare(&mut self, a: &[u8], _k: usize) -> &[i16] {
+            self.wide.clear();
+            self.wide.extend(a.iter().map(|&v| i16::from(v)));
+            &self.wide
+        }
+    }
+
+    /// The `R x C` sums of the tile at (`row`, `col`) into `acc`: activation
+    /// rows `row..row + R` (widened, see `Scratch::prepare`) by weight rows
+    /// `col..col + C`, over `k` (a multiple of 16).
+    ///
+    /// # Safety
+    /// Requires `simd128` (the module cfg). `R <= ROWS`, `C <= COLS`, and
+    /// `prepared` and `weights` hold those rows whole.
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    #[target_feature(enable = "simd128")]
+    unsafe fn tile<const R: usize, const C: usize>(
+        prepared: &[i16],
+        weights: &[i8],
+        k: usize,
+        row: usize,
+        col: usize,
+        acc: &mut [[i32; COLS]; ROWS],
+    ) {
+        debug_assert!(R <= ROWS && C <= COLS && k.is_multiple_of(LANES));
+        debug_assert!((row + R) * k <= prepared.len());
+        debug_assert!((col + C) * k <= weights.len());
+        let zero = i32x4_splat(0);
+        let mut sums = [[zero; C]; R];
+        let x = prepared.as_ptr();
+        let w = weights.as_ptr();
+        let mut off = 0;
+        while off < k {
+            let mut w_low = [zero; C];
+            let mut w_high = [zero; C];
+            for (c, (w_low, w_high)) in w_low.iter_mut().zip(w_high.iter_mut()).enumerate() {
+                // SAFETY: weight row `col + c < col + C` holds `k` bytes.
+                let v = unsafe { v128_load(w.add((col + c) * k + off) as *const v128) };
+                *w_low = i16x8_extend_low_i8x16(v);
+                *w_high = i16x8_extend_high_i8x16(v);
+            }
+            for (r, line) in sums.iter_mut().enumerate() {
+                // SAFETY: widened row `row + r` holds `k` values.
+                let base = unsafe { x.add((row + r) * k + off) };
+                let x_low = unsafe { v128_load(base as *const v128) };
+                let x_high = unsafe { v128_load(base.add(8) as *const v128) };
+                for ((sum, &w_low), &w_high) in line.iter_mut().zip(&w_low).zip(&w_high) {
+                    *sum = i32x4_add(
+                        *sum,
+                        i32x4_add(
+                            i32x4_dot_i16x8(x_low, w_low),
+                            i32x4_dot_i16x8(x_high, w_high),
+                        ),
+                    );
+                }
+            }
+            off += LANES;
+        }
+        for (acc, line) in acc.iter_mut().zip(&sums) {
+            for (acc, &sum) in acc.iter_mut().zip(line) {
+                *acc = lanes_sum(sum);
+            }
+        }
     }
 }
 

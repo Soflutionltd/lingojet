@@ -227,16 +227,24 @@ fn simd_backend_is_live_when_required() {
              the portable build unexpectedly compiled a SIMD kernel"
         );
     }
-    // Under wasm the only accelerated kernel is the pure-Rust SIMD128 one, so pin
-    // the exact name: a green wasm run then *proves* `backend()=="wasm-simd128"`
+    // Under wasm the only accelerated kernel is the pure-Rust one of the build,
+    // so pin its exact name: a green wasm run then *proves* the relaxed SIMD
+    // build runs `"wasm-relaxed-simd"` and the SIMD128 build `"wasm-simd128"`
     // (the assert message surfaces the actual value if it were anything else),
     // not merely that it isn't scalar.
     #[cfg(target_arch = "wasm32")]
-    assert_eq!(
-        backend, "wasm-simd128",
-        "wasm build must run the SIMD128 kernel; got {backend:?} — was it built \
-         without `-C target-feature=+simd128`?"
-    );
+    {
+        let expected = if cfg!(target_feature = "relaxed-simd") {
+            "wasm-relaxed-simd"
+        } else {
+            "wasm-simd128"
+        };
+        assert_eq!(
+            backend, expected,
+            "wasm build must run its SIMD kernel; got {backend:?} — was it built \
+             without `-C target-feature=+simd128` (and `+relaxed-simd`)?"
+        );
+    }
 }
 }
 
