@@ -16,7 +16,12 @@ import init, {
 	modelPlan
 } from '../wasm/lingojet.js';
 
+// The model list, and model files as downloaded (compressed) by earlier
+// versions: read once more, then replaced by the copy below.
 const CACHE = 'lingojet-models-v1';
+// The model files decompressed and checked: read back in milliseconds, where
+// decompressing and checking a 30 MB model again takes a few hundred.
+const RAW_CACHE = 'lingojet-models-raw-v1';
 // The models are Mozilla's, served from Lingojet's own mirror
 // (github.com/Soflutionltd/lingojet-models): Mozilla's file server refuses
 // Chrome (HTTP 406). A site may serve its own copy: recordsUrl and filesUrl.
@@ -36,8 +41,8 @@ const ready = init({ module_or_path: new URL(WASM, import.meta.url) });
 let translator = null;
 
 /** The cache, where the browser has one (secure pages). */
-async function openCache() {
-	return typeof caches === 'undefined' ? null : caches.open(CACHE);
+async function openCache(name = CACHE) {
+	return typeof caches === 'undefined' ? null : caches.open(name);
 }
 
 /** Keep a copy in the cache; a cache that is full or refused (private mode) only means no copy. */
@@ -89,25 +94,35 @@ async function bytesOf(response, progress) {
 }
 
 /**
- * A model file, downloaded once (its address names one version only) and
- * checked: a damaged copy in the cache is dropped and downloaded again.
+ * A model file, downloaded once (its address names one version only),
+ * checked against its checksum, and kept decompressed. `fresh` skips the
+ * kept copy (found damaged).
+ * @returns {Promise<{ bytes: Uint8Array, kept: boolean }>}
  */
-async function file(spec, progress) {
+async function file(spec, progress, fresh = false) {
+	const raw = await openCache(RAW_CACHE);
+	const kept = fresh ? undefined : await raw?.match(spec.url);
+	if (kept) return { bytes: await bytesOf(kept, progress), kept: true };
+	if (fresh) await raw?.delete(spec.url);
 	const cache = await openCache();
+	let bytes = null;
 	const cached = await cache?.match(spec.url);
 	if (cached) {
 		try {
-			return decompress(await bytesOf(cached, progress), spec.sha256 ?? undefined);
+			bytes = decompress(await bytesOf(cached, progress), spec.sha256 ?? undefined);
 		} catch {
-			await cache?.delete(spec.url);
+			// Damaged: downloaded again below.
 		}
+		await cache?.delete(spec.url);
 	}
-	const response = await fetch(spec.url);
-	if (!response.ok) throw new Error(`${spec.url}: HTTP ${response.status}`);
-	const compressed = await bytesOf(response.clone(), progress);
-	const bytes = decompress(compressed, spec.sha256 ?? undefined);
-	await keep(cache, spec.url, response);
-	return bytes;
+	if (!bytes) {
+		const response = await fetch(spec.url);
+		if (!response.ok) throw new Error(`${spec.url}: HTTP ${response.status}`);
+		bytes = decompress(await bytesOf(response, progress), spec.sha256 ?? undefined);
+	}
+	// `decompress` returns a copy out of WebAssembly memory, on an ArrayBuffer of its own.
+	await keep(raw, spec.url, new Response(/** @type {Uint8Array<ArrayBuffer>} */ (bytes)));
+	return { bytes, kept: false };
 }
 
 async function load(message) {
@@ -123,17 +138,43 @@ async function load(message) {
 	// Progress over every file: the one it is at, out of how many, and that file's bytes.
 	const progress = (index) => (loaded, total) =>
 		postMessage({ type: 'progress', file: specs[index].name, index: index + 1, count: specs.length, loaded, total });
-	const legs = [];
-	let index = 0;
-	for (const leg of plan.legs) {
-		const model = await file(leg.model, progress(index++));
-		const srcVocab = await file(leg.srcVocab, progress(index++));
-		const trgVocab = leg.trgVocab.url === leg.srcVocab.url ? srcVocab : await file(leg.trgVocab, progress(index++));
-		legs.push(new Translator(model, srcVocab, trgVocab));
+	/** @param {boolean} fresh */
+	const download = async (fresh) => {
+		/** @type {{ model: Uint8Array, srcVocab: Uint8Array, trgVocab: Uint8Array }[]} */
+		const legs = [];
+		let kept = false;
+		let index = 0;
+		/** @param {any} spec */
+		const get = async (spec) => {
+			const got = await file(spec, progress(index++), fresh);
+			kept ||= got.kept;
+			return got.bytes;
+		};
+		for (const leg of plan.legs) {
+			const model = await get(leg.model);
+			const srcVocab = await get(leg.srcVocab);
+			const trgVocab = leg.trgVocab.url === leg.srcVocab.url ? srcVocab : await get(leg.trgVocab);
+			legs.push({ model, srcVocab, trgVocab });
+		}
+		return { legs, kept };
+	};
+	let { legs, kept } = await download(false);
+	try {
+		build(legs, plan.pivot);
+	} catch (error) {
+		// A kept copy that no longer loads was damaged in the cache: once more from the network.
+		if (!kept) throw error;
+		({ legs, kept } = await download(true));
+		build(legs, plan.pivot);
 	}
-	translator?.free();
-	translator = legs.length === 1 ? legs[0] : Translator.pivot(legs[0], legs[1], plan.pivot);
 	return { kernel: kernel(), pivot: plan.pivot };
+}
+
+/** Load the models from their bytes. @param {{ model: Uint8Array, srcVocab: Uint8Array, trgVocab: Uint8Array }[]} legs @param {string | null} pivot */
+function build(legs, pivot) {
+	const translators = legs.map(({ model, srcVocab, trgVocab }) => new Translator(model, srcVocab, trgVocab));
+	translator?.free();
+	translator = translators.length === 1 ? translators[0] : Translator.pivot(translators[0], translators[1], /** @type {string} */ (pivot));
 }
 
 function loaded() {
