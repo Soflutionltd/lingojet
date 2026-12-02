@@ -4,15 +4,18 @@
 // - a visitor whose browser asks for one of the site's languages, arriving on
 //   the original site with no choice made yet, goes straight to the same page
 //   in that language; robots never do, so that search engines see every page;
-// - a switch, always shown, leads to the same page in each language, and
-//   remembers the choice (the visitor is then never redirected again).
+// - a switch, always shown, leads to the same page in each language (or to
+//   the home page of a language the page has no copy in), and remembers the
+//   choice (the visitor is then never redirected again): in a cookie for the
+//   domain the original and its copies share, else in each site's own storage,
+//   the choice going along in the address (?lingojet_lang=) from one to another.
 // The switch shows language names (default), flags, or both, as set by
 // `lingojet site --switch-style`, or on the tag of a page:
 //   <script src=".../lingojet-switch.js" data-style="names|flags|both"></script>
 // --switch-flags or data-flags="en:us,pt:br" pick the country of a flag;
 // data-auto="off" keeps the switch without the redirect.
 (() => {
-	const CONFIG = /*LINGOJET_CONFIG*/ { from: 'fr', languages: ['fr', 'en'], origin: 'https://example.com', target: 'https://{lang}.example.com', style: 'names', flags: '' } /*END*/;
+	const CONFIG = /*LINGOJET_CONFIG*/ { from: 'fr', languages: ['fr', 'en'], origin: 'https://example.com', target: 'https://{lang}.example.com', style: 'names', flags: '', pages: null } /*END*/;
 	const STORE = 'lingojet_lang';
 	const ROBOT = /bot|crawl|spider|slurp|mediapartners|facebookexternalhit|embedly|preview|headless|lighthouse/i;
 	const FLAG_OF = {
@@ -37,6 +40,23 @@
 	const home = CONFIG.origin.replace(/\/+$/, '');
 	const primary = (lang) => String(lang).toLowerCase().split(/[-_]/)[0];
 
+	/** A path as a page's identity: no query or fragment, decoded, no trailing slash. */
+	const keyOf = (path) => {
+		let bare = path.split(/[?#]/)[0];
+		try {
+			bare = decodeURI(bare);
+		} catch {
+			// A malformed escape stays as written.
+		}
+		return bare.replace(/\/+$/, '') || '/';
+	};
+	/** The path of a page's copies (with its query and fragment), or null for a page with none. */
+	const copyPath = (path) => {
+		if (!CONFIG.pages) return path;
+		const found = CONFIG.pages[keyOf(path)];
+		return found === undefined ? null : found + path.slice(path.split(/[?#]/)[0].length);
+	};
+
 	/** The language of this page, and its path as on the original site. */
 	const here = () => {
 		const url = location.href;
@@ -48,7 +68,10 @@
 		if (url === home || url.startsWith(`${home}/`)) return { lang: CONFIG.from, path: url.slice(home.length) || '/' };
 		return null;
 	};
-	const addressOf = (lang, path) => (lang === CONFIG.from ? home : base(lang)) + path;
+	const addressOf = (lang, path) => {
+		if (lang === CONFIG.from) return home + path;
+		return base(lang) + (copyPath(path) ?? '/');
+	};
 
 	// The choice, kept for the whole site: a cookie on the domain the original and its copies share.
 	const shared = () => {
@@ -60,12 +83,38 @@
 	};
 	const remembered = () => {
 		const cookie = document.cookie.split('; ').find((c) => c.startsWith(`${STORE}=`));
-		return cookie ? decodeURIComponent(cookie.slice(STORE.length + 1)) : null;
+		if (cookie) return decodeURIComponent(cookie.slice(STORE.length + 1));
+		try {
+			return localStorage.getItem(STORE);
+		} catch {
+			return null;
+		}
 	};
 	const remember = (lang) => {
 		const domain = shared();
 		document.cookie = `${STORE}=${encodeURIComponent(lang)}; Path=/; Max-Age=31536000; SameSite=Lax${domain ? `; Domain=${domain}` : ''}`;
+		try {
+			localStorage.setItem(STORE, lang);
+		} catch {
+			// Storage refused: the cookie alone keeps the choice.
+		}
 	};
+	/** An address in another language, carrying the choice when no cookie can. */
+	const carrying = (address, lang) => {
+		const url = new URL(address);
+		if (!shared() && url.host !== location.host) url.searchParams.set(STORE, lang);
+		return url.href;
+	};
+
+	// A choice brought along in the address: kept, and taken out of the address.
+	const params = new URLSearchParams(location.search);
+	const brought = params.get(STORE);
+	if (brought !== null) {
+		if (CONFIG.languages.includes(brought)) remember(brought);
+		params.delete(STORE);
+		const query = params.toString();
+		history.replaceState(history.state, '', location.pathname + (query ? `?${query}` : '') + location.hash);
+	}
 
 	const page = here();
 	if (!page) return;
@@ -74,9 +123,9 @@
 	if (auto && page.lang === CONFIG.from && remembered() === null && !ROBOT.test(navigator.userAgent) && !navigator.webdriver) {
 		const wanted = (navigator.languages?.length ? navigator.languages : [navigator.language]).map(primary);
 		const first = wanted.find((lang) => CONFIG.languages.includes(lang));
-		if (first && first !== CONFIG.from) {
+		if (first && first !== CONFIG.from && copyPath(page.path) !== null) {
 			remember(first);
-			location.replace(addressOf(first, page.path));
+			location.replace(carrying(addressOf(first, page.path), first));
 			return;
 		}
 	}
@@ -114,7 +163,7 @@
 		for (const lang of CONFIG.languages) {
 			const { name, flag, text } = label(lang);
 			const link = document.createElement('a');
-			link.href = addressOf(lang, page.path);
+			link.href = carrying(addressOf(lang, page.path), lang);
 			link.hreflang = lang;
 			link.lang = lang;
 			link.title = name;
