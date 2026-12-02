@@ -23,6 +23,10 @@ Links, bold, code and anything marked `translate="no"` keep their place. Text al
 
 ## From code
 
+```bash
+npm install lingojet
+```
+
 ```js
 import { createTranslator, supported } from 'lingojet';
 import { translatePage } from 'lingojet/page';

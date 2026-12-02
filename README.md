@@ -152,7 +152,7 @@ With SvelteKit, translate the prerendered pages (`adapter-static`, or `prerender
 
 ## In the browser
 
-[`lingojet`](packages/lingojet) on npm (not published yet) runs the engine in the visitor's browser, compiled to WebAssembly with SIMD (relaxed SIMD where the browser has it), in Web Workers, one per spare core up to four: translations the same as the native ones (on a 19-paragraph English page, one sentence of one paragraph comes out worded differently), about 790 words per second on one core of an Apple M2 Max in Chrome, a 1,500-word page in about 0.7 s on four, the part on screen in about 0.25 s. One line translates a live page, offered to the visitor in their language, including what the page adds later:
+[`lingojet`](https://www.npmjs.com/package/lingojet) on npm ([source](packages/lingojet)) runs the engine in the visitor's browser, compiled to WebAssembly with SIMD (relaxed SIMD where the browser has it), in Web Workers, one per spare core up to four: translations the same as the native ones (on a 19-paragraph English page, one sentence of one paragraph comes out worded differently), about 790 words per second on one core of an Apple M2 Max in Chrome, a 1,500-word page in about 0.7 s on four, the part on screen in about 0.25 s. One line translates a live page, offered to the visitor in their language, including what the page adds later:
 
 ```html
 <script type="module" src="https://cdn.jsdelivr.net/npm/lingojet/src/page.js" data-lingojet data-from="fr"></script>
