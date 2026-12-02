@@ -2,6 +2,7 @@
 skipped without it, unless LINGOJET_REQUIRE_MODELS is set."""
 
 import os
+import pickle
 import threading
 from pathlib import Path
 
@@ -50,6 +51,8 @@ def test_threads_translate_at_once(translator):
 def test_errors_and_the_cache(tmp_path):
     with pytest.raises(lingojet.LingojetError):
         lingojet.Translator.from_files("en", "fr", "/no/model.bin", "/no/v.spm", "/no/v.spm")
+    error = pickle.loads(pickle.dumps(lingojet.LingojetError("lost")))
+    assert isinstance(error, lingojet.LingojetError) and str(error) == "lost"
     assert lingojet.cached_models(str(tmp_path / "none")) == []
     assert lingojet.kernel()
     assert lingojet.__version__

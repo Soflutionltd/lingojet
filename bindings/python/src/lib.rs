@@ -11,7 +11,7 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 
 create_exception!(
-    _lingojet,
+    lingojet,
     LingojetError,
     PyException,
     "A model that could not be downloaded or loaded, a pair no model covers."
