@@ -1,0 +1,14 @@
+Lingojet
+Copyright 2026 Soflution Ltd
+
+Lingojet is licensed under the Mozilla Public License 2.0 (see LICENSE).
+
+It is based on fxtranslate 0.5.0 (https://crates.io/crates/fxtranslate),
+licensed under the Mozilla Public License 2.0.
+
+Vendored libraries keep their own licenses:
+  - gemmology (vendor/gemmology/LICENSE)
+  - xsimd (vendor/xsimd/LICENSE)
+
+The translation models are not part of this repository. They are
+published by Mozilla for Firefox Translations under their own terms.

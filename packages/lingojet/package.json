@@ -13,7 +13,7 @@
 			"default": "./src/page.js"
 		}
 	},
-	"files": ["src", "wasm/lingojet.js", "wasm/lingojet_bg.wasm", "wasm/lingojet-relaxed_bg.wasm", "README.md"],
+	"files": ["src", "wasm/lingojet.js", "wasm/lingojet_bg.wasm", "wasm/lingojet-relaxed_bg.wasm", "README.md", "LICENSE", "NOTICE"],
 	"sideEffects": ["./src/page.js"],
 	"license": "MPL-2.0",
 	"repository": {
