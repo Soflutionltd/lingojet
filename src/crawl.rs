@@ -575,7 +575,6 @@ fn write_manifest(dir: &Path, crawled: &Crawled) -> Result<(), String> {
             .iter()
             .map(|former| ("former".to_string(), JsonValue::String(former.clone()))),
     )
-    .into_iter()
     .collect();
     let json = JsonValue::Object(manifest)
         .stringify()
