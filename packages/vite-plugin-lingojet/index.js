@@ -17,7 +17,7 @@ export default function lingojet(options) {
 		throw new Error('vite-plugin-lingojet: `from` must be a language code, such as "fr"');
 	}
 	const to = Array.isArray(options.to) ? options.to : String(options.to ?? '').split(',');
-	const languages = to.map((lang) => lang.trim()).filter(Boolean);
+	const languages = to.map((lang) => String(lang).trim()).filter(Boolean);
 	if (languages.length === 0 || !languages.every((lang) => LANGUAGE.test(lang))) {
 		throw new Error('vite-plugin-lingojet: `to` must list language codes, such as ["en", "de"]');
 	}
@@ -31,11 +31,10 @@ export default function lingojet(options) {
 	// once the bundle is written, by `closeBundle`.
 	let appBuilder = false;
 	let svelteKit = false;
-	let done = false;
+	/** @type {string} */
+	let viteBase = '/';
 
 	async function translate() {
-		if (done) return;
-		done = true;
 		if (!options.dir && svelteKit) {
 			throw new Error(
 				'vite-plugin-lingojet: set `dir` to the folder the SvelteKit adapter writes, such as "build"'
@@ -47,7 +46,9 @@ export default function lingojet(options) {
 		}
 		const args = ['site', dir, '--from', options.from, '--to', languages.join(',')];
 		if (options.siteUrl) args.push('--site-url', options.siteUrl);
-		if (options.base) args.push('--base', options.base);
+		// Vite's `base` when it is a path ('/docs/'), unless `base` is given.
+		const base = options.base ?? (viteBase.startsWith('/') ? viteBase : '/');
+		if (base !== '/') args.push('--base', base);
 		args.push('--memory', resolve(root, options.memory ?? '.lingojet'));
 		if (options.threads) args.push('--threads', String(options.threads));
 		await run(options.bin ?? 'lingojet', args, root);
@@ -60,6 +61,7 @@ export default function lingojet(options) {
 			root = config.root;
 			outDir = resolve(config.root, config.build.outDir);
 			appBuilder = Boolean(config.builder);
+			viteBase = config.base;
 			svelteKit = config.plugins.some((plugin) => plugin.name.startsWith('vite-plugin-sveltekit'));
 		},
 		buildApp: {
