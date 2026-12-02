@@ -255,6 +255,8 @@ One build carries a kernel per instruction set (2 to 3 KB of code each) and uses
 | x86-64 with AVX-VNNI | `avxvnni` | exact |
 | x86-64 with AVX2 | `avx2` | exact |
 | Any x86-64 since 2006 (SSSE3) | `ssse3` | exact |
+| WebAssembly with relaxed SIMD: Chrome 114, Firefox 146 and later | `wasm-relaxed-simd` | exact |
+| WebAssembly with SIMD128: the other browsers | `wasm-simd128` | exact |
 
 "Exact" means the same integer sums as the scalar kernel, so the same translation on every CPU: `tests/gemm_parity.rs` checks every kernel the CPU runs against it, on adversarial inputs too. The ARM, AVX2 and SSSE3 kernels are Lingojet's own, on gemmology's weight layout: the 64-bit ARM ones compute three rows per loaded weight register (the 32-bit one, with half the registers, one), the x86 ones two, and the x86 ones widen bytes to 16 bits before multiplying, where gemmology's (and Firefox's) sum two products in a 16-bit lane that saturates on extreme values.
 
