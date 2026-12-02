@@ -44,12 +44,18 @@ pub struct Engine {
 
 // The engine holds only immutable state after load (weights are packed once and
 // read-only; all per-call scratch is thread-local), so it is `Sync` and can be
-// shared by reference across the data-parallel workers. Assert it at compile time
-// so a future field with interior mutability can't silently break the invariant.
+// shared by reference across the data-parallel workers; it owns its weights
+// outright, so it is `Send` too (created on one thread, used or dropped on
+// another, as the Swift and Kotlin bindings do). Assert both at compile time so
+// a future field can't silently break either.
 #[cfg(feature = "threads")]
 const _: fn() = || {
     fn assert_sync<T: Sync>() {}
     assert_sync::<Engine>();
+};
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Engine>();
 };
 
 thread_local! {
