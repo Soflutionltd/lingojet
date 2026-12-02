@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Every SIMD kernel of the target must build, and every model test must find
+  # its model: a green run cannot hide a scalar fallback or a skipped test.
+  LINGOJET_REQUIRE_SIMD: "1"
+  LINGOJET_REQUIRE_MODELS: "1"
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest      # x86-64 Linux, GCC
+          - ubuntu-24.04-arm   # aarch64 Linux, GCC
+          - macos-latest       # Apple silicon
+          - macos-15-intel     # x86-64 macOS
+          - windows-latest     # x86-64 Windows, MSVC + clang-cl
+          - windows-11-arm     # aarch64 Windows, MSVC + clang-cl
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+
+      - name: CPU
+        run: |
+          case "$RUNNER_OS" in
+            Linux) lscpu | grep -E 'Model name|Flags' ;;
+            macOS) sysctl -n machdep.cpu.brand_string; sysctl -a | grep -E 'hw.optional.(arm.FEAT_(I8MM|DotProd)|avx2|avx512)' || true ;;
+            Windows) powershell -Command "(Get-CimInstance Win32_Processor).Name" ;;
+          esac
+
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+
+      - name: Kernels this CPU runs
+        run: cargo run --release --example kernels | tee kernels.txt
+
+      - name: Tests
+        run: cargo test --release --features fast,threads,icu-segmenter
+
+      - name: Tests on every kernel
+        run: |
+          tr -d '\r' < kernels.txt | while read -r kernel; do
+            echo "::group::LINGOJET_KERNEL=$kernel"
+            # On the scalar kernel no SIMD one runs, by design.
+            require_simd=1; [ "$kernel" = scalar ] && require_simd=
+            LINGOJET_KERNEL="$kernel" LINGOJET_REQUIRE_SIMD="$require_simd" \
+              cargo test --release --features fast,threads,icu-segmenter \
+              --test gemm_parity --test translate --test batched_decode --test batched_encode \
+              --test decoder_seed --test wemb_read_row
+            echo "::endgroup::"
+          done
+
+      - name: Tests with the GEMM thread pool
+        env:
+          LINGOJET_GEMM_THREADS: "4"
+        run: cargo test --release --features fast,threads,gemm-threads --test gemm_parity
+
+      - name: Tests with all features
+        # `portable` is among them, which leaves the SIMD kernels out on purpose.
+        env:
+          LINGOJET_REQUIRE_SIMD: ""
+        run: cargo test --release --all-features
+
+      - name: C interface
+        run: python scripts/c_smoke.py
+
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cbindgen@0.29.4
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: C header up to date
+        run: cbindgen --config cbindgen.toml --output include/lingojet.h --verify src/capi.rs
+
+      - name: Portable build is scalar
+        env:
+          LINGOJET_REQUIRE_SIMD: ""
+          LINGOJET_REQUIRE_SCALAR: "1"
+        run: cargo test --release --features portable --test gemm_parity
+
+      - name: WebAssembly with SIMD128
+        env:
+          LINGOJET_REQUIRE_SIMD: "1"
+          RUSTFLAGS: -C target-feature=+simd128
+        run: cargo check --target wasm32-unknown-unknown --features fast --tests
