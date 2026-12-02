@@ -342,7 +342,7 @@ mod imp {
     // threads (feature `threads`) without duplicating the packed weights.
     unsafe impl Sync for PreparedB {}
 
-    // SAFETY: `handle` is an owned heap block (`std::aligned_alloc`, or
+    // SAFETY: `handle` is an owned heap block (`posix_memalign`, or
     // `_aligned_malloc` on Windows) that no thread-local state refers to, and
     // `free_b` releases it with the matching `free`, which any thread may call;
     // the shim's byte counter is atomic. Moving a `PreparedB` to another thread,
