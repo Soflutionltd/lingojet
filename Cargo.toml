@@ -34,7 +34,7 @@ memmap2 = { version = "0.9", optional = true }
 # Tiny JSON parser for the Remote Settings records response (no serde/proc-macro).
 tinyjson = { version = "2", optional = true }
 # Pure-Rust zstd *decoder* (attachments are zstd); decode-only, no C toolchain.
-ruzstd = { version = "0.7", optional = true }
+ruzstd = { version = "0.9.1", optional = true }
 # SHA-256 to verify decompressed attachments against the record's decompressedHash.
 sha2 = { version = "0.10", optional = true }
 # Platform-native cache directory (macOS/Linux/Windows) for the model cache root.
