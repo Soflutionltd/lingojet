@@ -90,6 +90,9 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: HTML and site translation
+        run: cargo test --release --features fast,threads,icu-segmenter,cli --lib --test html --test site
+
       - name: Tests with the GEMM thread pool
         env:
           LINGOJET_GEMM_THREADS: "4"
@@ -103,6 +106,58 @@ jobs:
 
       - name: C interface
         run: python scripts/c_smoke.py
+
+  action:
+    name: action (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: A site to translate
+        shell: bash
+        run: |
+          mkdir -p site/dist/blog
+          printf '%s' '<!doctype html><html lang="en"><head><title>Welcome</title></head><body><p>Read <a href="/blog/">our blog</a> today.</p><img src="logo.png" alt="Our logo"></body></html>' > site/dist/index.html
+          printf '%s' '<!doctype html><html lang="en"><head><title>Blog</title></head><body><h1>Our blog</h1><a href="/">Home</a></body></html>' > site/dist/blog/index.html
+      - uses: ./
+        with:
+          dir: site/dist
+          from: en
+          to: fr,de
+          site-url: https://example.com
+          memory: site/.lingojet
+      - name: The copies are there, translated
+        shell: bash
+        run: |
+          set -x
+          grep -q '<html lang="fr">' site/dist/fr/index.html
+          grep -q '<html lang="de">' site/dist/de/blog/index.html
+          grep -q 'href="/fr/blog/"' site/dist/fr/index.html
+          grep -q 'src="../logo.png"' site/dist/fr/index.html
+          grep -q 'hreflang="de" href="https://example.com/de/"' site/dist/index.html
+          ! grep -q 'Read ' site/dist/fr/index.html
+          grep -q '"from": "en"' site/.lingojet/memory.json
+
+  vite-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: The lingojet command
+        run: cargo build --release --features cli --bin lingojet
+      - name: The plugin builds a translated site
+        working-directory: packages/vite-plugin-lingojet
+        run: |
+          npm install --no-save --no-package-lock vite@8
+          node test.mjs "$GITHUB_WORKSPACE/target/release/lingojet"
 
   checks:
     runs-on: ubuntu-latest
