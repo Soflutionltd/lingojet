@@ -347,3 +347,49 @@ fn a_fragment_stays_a_fragment_and_a_page_a_page() {
     .expect("translated");
     assert!(page.contains(r#"<html lang="fr">"#), "{page}");
 }
+
+#[test]
+fn a_fragment_keeps_all_it_holds() {
+    let Some(translation) = en_fr() else { return };
+    let header = translate_html(&translation, "<header><h1>Thank you.</h1></header>", "fr")
+        .expect("translated");
+    assert!(
+        header.starts_with("<header><h1>"),
+        "a <header> is not a <head>: {header}"
+    );
+    assert!(header.contains("Merci"), "{header}");
+    let styled = translate_html(
+        &translation,
+        "<style>p { color: red }</style><!-- a note --><script>var x = \"<body>\";</script><p data-x=\"<body\">Thank you.</p>",
+        "fr",
+    )
+    .expect("translated");
+    assert!(
+        styled.starts_with("<style>p { color: red }</style><!-- a note --><script>"),
+        "{styled}"
+    );
+    assert!(
+        !styled.contains("<html") && styled.contains("Merci"),
+        "{styled}"
+    );
+    let row =
+        translate_html(&translation, "<tr><td>Thank you.</td></tr>", "fr").expect("translated");
+    assert!(
+        row.starts_with("<tr><td>") && row.contains("Merci"),
+        "{row}"
+    );
+    let cell = translate_html(&translation, "<td>Thank you.</td>", "fr").expect("translated");
+    assert!(
+        cell.starts_with("<td>") && cell.ends_with("</td>"),
+        "{cell}"
+    );
+    let text = translate_html(&translation, "Thank you.", "fr").expect("translated");
+    assert!(text.contains("Merci") && !text.contains('<'), "{text}");
+    // A page is a page wherever its <body> is, multibyte text before it included.
+    let long = format!(
+        "<!-- {} --><html><body><p>Thank you.</p></body></html>",
+        "é".repeat(700)
+    );
+    let page = translate_html(&translation, &long, "fr").expect("translated");
+    assert!(page.contains(r#"<html lang="fr">"#), "{page}");
+}
