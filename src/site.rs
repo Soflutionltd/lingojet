@@ -233,7 +233,8 @@ fn base_path(base: &str) -> String {
 /// The page a site path (relative to the site root, no leading slash, no
 /// query) is, if any: the file itself, `x.html` for `x`, `x/index.html`.
 fn page_at(path: &str, pages: &HashSet<String>) -> Option<String> {
-    let path = path.trim_start_matches('/');
+    let path = percent_decode(path.trim_start_matches('/'));
+    let path = path.as_str();
     let candidates = if path.is_empty() || path.ends_with('/') {
         vec![format!("{path}index.html")]
     } else {
@@ -246,6 +247,31 @@ fn page_at(path: &str, pages: &HashSet<String>) -> Option<String> {
     candidates
         .into_iter()
         .find(|candidate| pages.contains(candidate))
+}
+
+/// `text` with its `%XX` escapes decoded (`my%20page` is `my page`); an
+/// escape that is not UTF-8 is kept as written.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[at], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// `relative` resolved against the folder `folder` ("" or "blog/"), with `.`
@@ -299,8 +325,14 @@ fn rewrite_url(
     if let Some(absolute) = path.strip_prefix('/') {
         // From the site root: only links to pages change.
         let inside = format!("/{absolute}");
-        let local = inside.strip_prefix(base.trim_end_matches('/'))?;
-        if link && page_at(local, pages).is_some() {
+        let local = if base == "/" {
+            inside
+        } else if inside == base.trim_end_matches('/') {
+            "/".to_string()
+        } else {
+            format!("/{}", inside.strip_prefix(base)?)
+        };
+        if link && page_at(&local, pages).is_some() {
             return Some(format!(
                 "{base}{lang}/{}{rest}",
                 local.trim_start_matches('/')
@@ -316,6 +348,73 @@ fn rewrite_url(
     // A file: one folder further up than before.
     let depth = folder.matches('/').count();
     Some(format!("{}{target}{rest}", "../".repeat(depth + 1)))
+}
+
+/// A `srcset` with each image URL changed by `rewrite`: candidates are a URL
+/// (which may hold commas, as a `data:` URL does) then descriptors (`2x`,
+/// `480w`), separated by commas.
+fn rewrite_srcset(value: &str, rewrite: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let mut url = &rest[..url_end];
+        rest = &rest[url_end..];
+        let mut descriptors = "";
+        if let Some(stripped) = url.strip_suffix(',') {
+            url = stripped;
+        } else {
+            let end = rest.find(',').unwrap_or(rest.len());
+            descriptors = rest[..end].trim();
+            rest = &rest[end..];
+        }
+        let url = rewrite(url).unwrap_or_else(|| url.to_string());
+        out.push(if descriptors.is_empty() {
+            url
+        } else {
+            format!("{url} {descriptors}")
+        });
+    }
+    out.join(", ")
+}
+
+/// CSS with each relative `url(...)` changed by `rewrite`; `None` when none
+/// changes.
+fn rewrite_css_urls(css: &str, rewrite: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut out = String::with_capacity(css.len());
+    let mut changed = false;
+    let mut rest = css;
+    while let Some(open) = rest.find("url(") {
+        out.push_str(&rest[..open + 4]);
+        let after = &rest[open + 4..];
+        let Some(close) = after.find(')') else {
+            rest = after;
+            break;
+        };
+        let inner = after[..close].trim();
+        let quote = inner
+            .chars()
+            .next()
+            .filter(|c| *c == '"' || *c == '\'')
+            .map(String::from)
+            .unwrap_or_default();
+        let url = inner.trim_matches(|c| c == '"' || c == '\'');
+        match rewrite(url) {
+            Some(new) => {
+                out.push_str(&format!("{quote}{new}{quote}"));
+                changed = true;
+            }
+            None => out.push_str(&after[..close]),
+        }
+        out.push(')');
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
 }
 
 /// `code` with each string literal that is a relative path (`"./x"`,
@@ -353,7 +452,12 @@ fn rewrite_relative_strings(
 
 /// The address of `page` in `lang` (`None`: the original).
 fn page_url(site: &str, base: &str, lang: Option<&str>, page: &str) -> String {
-    let path = page.strip_suffix("index.html").unwrap_or(page);
+    let path = if page == "index.html" {
+        ""
+    } else {
+        page.strip_suffix("/index.html")
+            .map_or(page, |folder| &page[..folder.len() + 1])
+    };
     let prefix = lang.map(|lang| format!("{lang}/")).unwrap_or_default();
     format!("{}{base}{prefix}{path}", site.trim_end_matches('/'))
 }
@@ -381,13 +485,18 @@ pub fn translate_site(
             return Err(format!("{lang} is the language of the site"));
         }
     }
+    let mut targets: Vec<String> = Vec::new();
+    for lang in &options.to {
+        if !targets.contains(lang) {
+            targets.push(lang.clone());
+        }
+    }
     let base = base_path(&options.base);
     let memory = read_memory(&options.memory_dir, from)?;
     let corrections = read_corrections(&options.memory_dir)?;
     // The language folders of this run and of earlier ones are output, not
     // pages to translate.
-    let outputs: Vec<String> = options
-        .to
+    let outputs: Vec<String> = targets
         .iter()
         .chain(memory.keys())
         .chain(corrections.keys())
@@ -412,7 +521,7 @@ pub fn translate_site(
     // The languages left out of this run keep their memory.
     let mut next_memory: Memory = memory
         .iter()
-        .filter(|(lang, _)| !options.to.contains(lang))
+        .filter(|(lang, _)| !targets.contains(lang))
         .map(|(lang, entries)| (lang.clone(), entries.clone()))
         .collect();
     let mut reports = Vec::new();
@@ -420,14 +529,14 @@ pub fn translate_site(
     let alternates = |page: &str| -> Option<Vec<(String, String)>> {
         let site = options.site_url.as_deref()?;
         let mut links = vec![(from.to_string(), page_url(site, &base, None, page))];
-        for lang in &options.to {
+        for lang in &targets {
             links.push((lang.clone(), page_url(site, &base, Some(lang), page)));
         }
         links.push(("x-default".to_string(), page_url(site, &base, None, page)));
         Some(links)
     };
 
-    for lang in &options.to {
+    for (done, lang) in targets.iter().enumerate() {
         let started = Instant::now();
         let mut report = LanguageReport {
             lang: lang.clone(),
@@ -473,34 +582,56 @@ pub fn translate_site(
             report.translated = missing.len();
         }
         next_memory.insert(lang.clone(), kept);
+        // Saved now, with what the languages still to come had: a failure
+        // further on loses nothing.
+        let mut saved = next_memory.clone();
+        for later in &targets[done + 1..] {
+            if let Some(entries) = memory.get(later) {
+                saved.insert(later.clone(), entries.clone());
+            }
+        }
+        write_file(
+            &options.memory_dir.join(MEMORY_FILE),
+            &memory_json(from, &saved),
+        )?;
 
         for (page_path, html) in &sources {
             let page = Page::parse(html);
             page.translate(&translations, lang)
                 .map_err(|error| format!("{page_path}: {error}"))?;
             page.rewrite_urls(&|tag, attribute, value| {
+                // A `<link>` to a page (canonical, alternate) leads to it in
+                // the language; one to a file (a stylesheet) reaches the file.
                 let link = matches!(
                     (tag, attribute),
-                    ("a" | "area", "href") | ("form", "action")
+                    ("a" | "area" | "link", "href") | ("form", "action")
                 );
                 if attribute == "srcset" {
-                    let entries: Vec<String> = value
-                        .split(',')
-                        .map(|entry| {
-                            let entry = entry.trim();
-                            let (url, size) = entry.split_once(' ').unwrap_or((entry, ""));
-                            let url = rewrite_url(url, false, page_path, lang, &base, &page_set)
-                                .unwrap_or_else(|| url.to_string());
-                            if size.is_empty() {
-                                url
-                            } else {
-                                format!("{url} {size}")
-                            }
-                        })
-                        .collect();
-                    return Some(entries.join(", "));
+                    return Some(rewrite_srcset(value, &|url| {
+                        rewrite_url(url, false, page_path, lang, &base, &page_set)
+                    }));
                 }
                 rewrite_url(value, link, page_path, lang, &base, &page_set)
+            });
+            page.rewrite_styles(&|css| {
+                rewrite_css_urls(css, &|url| {
+                    rewrite_url(url, false, page_path, lang, &base, &page_set)
+                })
+            });
+            // The page's own address names the translated page.
+            page.rewrite_own_address(&|url| {
+                let site = options
+                    .site_url
+                    .as_deref()
+                    .map(|site| site.trim_end_matches('/'));
+                match site.and_then(|site| url.strip_prefix(site).map(|path| (site, path))) {
+                    Some((site, path)) if path.is_empty() || path.starts_with('/') => {
+                        let path = if path.is_empty() { "/" } else { path };
+                        rewrite_url(path, true, page_path, lang, &base, &page_set)
+                            .map(|path| format!("{site}{path}"))
+                    }
+                    _ => rewrite_url(url, true, page_path, lang, &base, &page_set),
+                }
             });
             if let Some(links) = alternates(page_path) {
                 page.set_alternates(&links);
@@ -614,7 +745,53 @@ mod tests {
     }
 
     #[test]
+    fn srcset_and_css_urls_follow_the_copy() {
+        let pages = set(&["index.html"]);
+        let rewrite = |url: &str| rewrite_url(url, false, "index.html", "fr", "/", &pages);
+        assert_eq!(
+            rewrite_srcset(
+                "img/a.png 1x, data:image/png;base64,AAAA 2x,img/b.png",
+                &rewrite
+            ),
+            "../img/a.png 1x, data:image/png;base64,AAAA 2x, ../img/b.png"
+        );
+        assert_eq!(
+            rewrite_css_urls(
+                "background:url(img/x.png) no-repeat; mask: url('/m.svg'); x: url(\"y.png\")",
+                &rewrite
+            )
+            .as_deref(),
+            Some(
+                "background:url(../img/x.png) no-repeat; mask: url('/m.svg'); x: url(\"../y.png\")"
+            )
+        );
+        assert_eq!(rewrite_css_urls("color: red", &rewrite), None);
+    }
+
+    #[test]
+    fn encoded_page_names_are_pages_and_bases_end_at_a_slash() {
+        let pages = set(&["index.html", "my page.html", "about.html"]);
+        assert_eq!(
+            rewrite_url("/my%20page", true, "index.html", "fr", "/", &pages).as_deref(),
+            Some("/fr/my%20page")
+        );
+        let base = base_path("/docs");
+        assert_eq!(
+            rewrite_url("/docsearch/about", true, "index.html", "fr", &base, &pages),
+            None
+        );
+        assert_eq!(
+            rewrite_url("/docs", true, "index.html", "fr", &base, &pages).as_deref(),
+            Some("/docs/fr/")
+        );
+    }
+
+    #[test]
     fn page_addresses_drop_index_html() {
+        assert_eq!(
+            page_url("https://example.com", "/", None, "myindex.html"),
+            "https://example.com/myindex.html"
+        );
         assert_eq!(
             page_url("https://example.com/", "/", None, "index.html"),
             "https://example.com/"

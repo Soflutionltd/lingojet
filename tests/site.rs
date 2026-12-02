@@ -39,13 +39,13 @@ fn a_site_is_translated_once_and_corrections_win() {
     let dist = dir.join("dist");
     write(
         &dist.join("index.html"),
-        r#"<!doctype html><html><head><title>Home</title><link rel="stylesheet" href="style.css"></head>
+        r#"<!doctype html><html><head><title>Home</title><link rel="stylesheet" href="style.css"><link rel="canonical" href="https://example.com/"><meta property="og:url" content="https://example.com/"></head>
 <body><nav><a href="/">Home</a> <a href="/blog/">Blog</a></nav>
 <p>Read <a href="/blog/first.html">our first article</a> today.</p><img src="img/logo.png" alt="Our logo"></body></html>"#,
     );
     write(
         &dist.join("blog/index.html"),
-        r#"<html><body><nav><a href="/">Home</a> <a href="/blog/">Blog</a></nav><a href="first.html">Our first article</a></body></html>"#,
+        r#"<html><body><nav><a href="/">Home</a> <a href="/blog/">Blog</a></nav><a href="first.html">Our first article</a><div style="background:url(cover.jpg)"></div></body></html>"#,
     );
     write(
         &dist.join("blog/first.html"),
@@ -78,11 +78,21 @@ fn a_site_is_translated_once_and_corrections_win() {
     assert!(home.contains(r#"href="/fr/blog/""#), "{home}");
     assert!(home.contains(r#"href="/fr/blog/first.html""#), "{home}");
     assert!(home.contains(r#"href="../style.css""#), "{home}");
+    assert!(
+        home.contains(r#"rel="canonical" href="https://example.com/fr/""#),
+        "{home}"
+    );
+    assert!(
+        home.contains(r#"content="https://example.com/fr/""#),
+        "{home}"
+    );
     assert!(home.contains(r#"src="../img/logo.png""#), "{home}");
     assert!(
         home.contains(r#"hreflang="fr" href="https://example.com/fr/""#),
         "{home}"
     );
+    let blog = read(&dist.join("fr/blog/index.html"));
+    assert!(blog.contains("url(../../blog/cover.jpg)"), "{blog}");
     let article = read(&dist.join("fr/blog/first.html"));
     assert!(article.contains(r#"src="../../img/logo.png""#), "{article}");
     assert!(
