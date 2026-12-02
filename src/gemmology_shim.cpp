@@ -37,6 +37,17 @@
 
 #include "gemmology.h"
 
+#ifndef LINGOJET_SUFFIX
+#error "lingojet: build.rs must define LINGOJET_SUFFIX"
+#endif
+#if defined(LINGOJET_GEMM_DOTPROD)
+#define LINGOJET_ARCH lingojet_dotprod
+#define LINGOJET_ARCH_NAME "dotprod+neon64"
+#elif defined(LINGOJET_GEMM_NEON)
+#define LINGOJET_ARCH lingojet_neon
+#define LINGOJET_ARCH_NAME "arm64+neon"
+#endif
+
 // KERNEL VARIANTS. build.rs defines exactly one LINGOJET_GEMM_* and the matching
 // LINGOJET_SUFFIX per compilation:
 //   I8MM      aarch64 with i8mm (Apple M2 and later, A15 and later, recent
@@ -46,10 +57,31 @@
 //   NEON      any aarch64: gemmology's NEON kernel (widening multiplies). Exact.
 //   AVX512VNNI, AVXVNNI  x86_64 with VNNI: gemmology's vpdpbusd kernels. Exact.
 //   AVX2, SSSE3          x86_64: gemmology's maddubs kernels. Saturating.
+#if defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
+// The dotprod and NEON variants both use gemmology's NEON code, compiled with
+// different flags. Each gets its own arch type, derived from neon64 the way
+// xsimd declares i8mm<neon64>, so that their template instantiations have
+// distinct names: a linker could otherwise keep one variant's copy of a shared
+// instantiation for both, and run dotprod code on a CPU without it.
+namespace xsimd {
+struct LINGOJET_ARCH : neon64 {
+  static constexpr bool supported() noexcept { return XSIMD_WITH_NEON64; }
+  static constexpr bool available() noexcept { return true; }
+  static constexpr char const *name() noexcept { return LINGOJET_ARCH_NAME; }
+};
+namespace types {
+XSIMD_DECLARE_SIMD_REGISTER_ALIAS(LINGOJET_ARCH, neon64);
+template <class T>
+struct get_bool_simd_register<T, LINGOJET_ARCH>
+    : detail::neon_bool_simd_register<T, LINGOJET_ARCH> {};
+}  // namespace types
+}  // namespace xsimd
+#endif
+
 #if defined(LINGOJET_GEMM_I8MM)
 using Arch = xsimd::i8mm<xsimd::neon64>;
 #elif defined(LINGOJET_GEMM_DOTPROD) || defined(LINGOJET_GEMM_NEON)
-using Arch = xsimd::neon64;
+using Arch = xsimd::LINGOJET_ARCH;
 #elif defined(LINGOJET_GEMM_AVX512VNNI)
 using Arch = xsimd::avx512vnni<xsimd::avx512bw>;
 #elif defined(LINGOJET_GEMM_AVXVNNI)
@@ -62,9 +94,7 @@ using Arch = xsimd::ssse3;
 #error "lingojet: build.rs must define one LINGOJET_GEMM_* kernel variant"
 #endif
 
-#ifndef LINGOJET_SUFFIX
-#error "lingojet: build.rs must define LINGOJET_SUFFIX"
-#endif
+
 #define LJ_CAT2(a, b) a##b
 #define LJ_CAT(a, b) LJ_CAT2(a, b)
 #define LJ_FN(name) LJ_CAT(name, LINGOJET_SUFFIX)
@@ -330,13 +360,7 @@ size_t LJ_FN(gemmology_gemm_threads)() {
 // The kernel's name ("i8mm+neon64", "dotprod+neon64", "avx2", ...), from the
 // arch actually instantiated above, so the Rust side (and CI) can prove which
 // SIMD kernel is live. Returns a static string; never null.
-const char *LJ_FN(gemmology_backend_name)() {
-#if defined(LINGOJET_GEMM_DOTPROD)
-  return "dotprod+neon64";
-#else
-  return Arch::name();
-#endif
-}
+const char *LJ_FN(gemmology_backend_name)() { return Arch::name(); }
 
 // Read logical row `id` (0 <= id < n) of the packed weight back into `out`
 // (length k), inverting PrepareBQuantizedTransposed. That pack is a pure

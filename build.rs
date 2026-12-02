@@ -153,6 +153,12 @@ fn main() {
             .include(&gemmology)
             .include(&xsimd)
             .file("src/gemmology_shim.cpp");
+        // Clang targets the platform's default CPU on top of -march (an Apple M1
+        // for macOS), which would let a variant use instructions beyond its own
+        // set: start it from the generic CPU instead.
+        if arch == "aarch64" && build.get_compiler().is_like_clang() {
+            build.flag("-mcpu=generic");
+        }
         for flag in *flags {
             build.flag(flag);
         }
