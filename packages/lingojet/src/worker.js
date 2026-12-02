@@ -23,7 +23,15 @@ const CACHE = 'lingojet-models-v1';
 const MIRROR = 'https://lingojet-models.soflution.com';
 // The file root the model list names; replaced by the mirror's.
 const MOZILLA_FILES = 'https://firefox-settings-attachments.cdn.mozilla.net';
-const ready = init();
+// The relaxed SIMD build where the browser runs it (Chrome 114, Firefox 146 and
+// later): a module using `i32x4.relaxed_dot_i8x16_i7x16_add_s`, the
+// instruction its kernel uses, validates only there.
+const RELAXED_PROBE = new Uint8Array([
+	0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 19, 1, 17, 0, 65, 0, 253, 15,
+	65, 0, 253, 15, 65, 0, 253, 15, 253, 147, 2, 11
+]);
+const WASM = WebAssembly.validate(RELAXED_PROBE) ? '../wasm/lingojet-relaxed_bg.wasm' : '../wasm/lingojet_bg.wasm';
+const ready = init({ module_or_path: new URL(WASM, import.meta.url) });
 /** @type {Translator | null} */
 let translator = null;
 

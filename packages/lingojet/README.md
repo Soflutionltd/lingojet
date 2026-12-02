@@ -38,7 +38,7 @@ if (supported()) {
 
 ## Requirements
 
-WebAssembly SIMD: Chrome 91, Firefox 89, Safari 16.4 or later (`supported()` says). One core; measured on an Apple M2 Pro, about 330 words per second, a seventh of the native engine on one core.
+WebAssembly SIMD: Chrome 91, Firefox 89, Safari 16.4 or later (`supported()` says). Where the browser has relaxed SIMD (Chrome 114, Firefox 146 and later), a faster build runs: on one core of an Apple M2 Max, about 790 words per second in Chrome, and about 335 on the SIMD128 build.
 
 ## Build and test
 

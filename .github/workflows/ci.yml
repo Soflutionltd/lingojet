@@ -185,6 +185,14 @@ jobs:
           cargo install wasm-bindgen-cli --version "$version" --locked
       - name: Test models
         run: python scripts/fetch_test_models.py
+      - name: Kernels match the scalar one, run under WebAssembly
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: |
+          for features in +simd128 +simd128,+relaxed-simd; do
+            RUSTFLAGS="-C target-feature=$features" \
+              cargo test --release --target wasm32-unknown-unknown --features fast --test gemm_parity
+          done
       - name: Build the package
         run: packages/lingojet/build.sh
       - name: Identical to the native engine

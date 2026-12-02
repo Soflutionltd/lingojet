@@ -36,7 +36,7 @@ export interface Translator {
 	readonly to: string;
 	/** The language translations go through, when no model links the two directly. */
 	readonly pivot: string | null;
-	/** The CPU kernel: "wasm-simd128". */
+	/** The CPU kernel: "wasm-relaxed-simd", or "wasm-simd128" where the browser lacks relaxed SIMD. */
 	readonly kernel: string;
 	translate(text: string): Promise<string>;
 	translateTexts(texts: string[]): Promise<string[]>;
