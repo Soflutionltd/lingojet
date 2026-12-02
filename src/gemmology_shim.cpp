@@ -173,7 +173,7 @@ inline void aligned_free(void *block) {
 #if defined(_WIN32)
   _aligned_free(block);
 #else
-  aligned_free(block);
+  std::free(block);
 #endif
 }
 
