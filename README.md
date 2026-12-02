@@ -146,6 +146,32 @@ With SvelteKit, translate the prerendered pages (`adapter-static`, or `prerender
 
 The models come from Lingojet's mirror of Mozilla's, [`lingojet-models`](https://github.com/Soflutionltd/lingojet-models), served at `https://lingojet-models.soflution.com` and cached by the browser: Mozilla's own file server refuses Chrome. `cargo build --target wasm32-unknown-unknown --features wasm` with `-C target-feature=+simd128` builds the engine, `packages/lingojet/build.sh` the package.
 
+## iOS, macOS and Android
+
+Swift and Kotlin bindings, generated with [UniFFI](https://github.com/mozilla/uniffi-rs) from [`bindings/lingojet-ffi`](bindings/lingojet-ffi), run the engine in the app, with its SIMD kernels (i8mm and dotprod on recent iPhones and Android phones). A `Translator` downloads its models once into a folder the app picks, then translates with no network; a pair without English goes through English. Every call blocks while it works: call it off the main thread.
+
+```swift
+import Lingojet
+
+let models = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("lingojet").path
+let translator = try await Task.detached {
+    try Translator.download(from: "en", to: "fr", cacheDir: models, threads: 0)
+}.value
+let french = translator.translate(text: "Thanks for your message. See you Thursday.")
+```
+
+```kotlin
+import com.soflution.lingojet.Translator
+
+val translator = withContext(Dispatchers.Default) {
+    Translator.download("en", "fr", File(context.filesDir, "lingojet").path, 0u)
+}
+val french = translator.translate("Thanks for your message. See you Thursday.")
+```
+
+`translateTexts` translates several texts together (faster than one by one), `translateHtml` a page or fragment with its tags in place, `Translator.fromFiles` loads models the app ships, `cachedModels` and `removeModel` manage the downloaded ones. [`bindings/apple/build.sh`](bindings/apple/build.sh) builds `LingojetFFI.xcframework` (iOS, the simulator, macOS) for the Swift Package at the root of this repository; [`bindings/android/build.sh`](bindings/android/build.sh) builds the AAR (arm64-v8a, armeabi-v7a, x86_64; minSdk 24). Neither is published yet: build them from this repository.
+
 ## From C and other languages
 
 The `capi` feature builds Lingojet as a C library, the base for C++, Swift, Kotlin, Python, Node, PHP and any language with a C FFI: `cargo build --release --features capi,threads,icu-segmenter` gives a shared library (`liblingojet.so`, `.dylib`, `lingojet.dll`) and a static one (`liblingojet.a`, `lingojet.lib`), with the header [`include/lingojet.h`](include/lingojet.h).
@@ -242,7 +268,7 @@ Lingojet aims to be the translation engine you can drop anywhere. Contributions 
 
 - **Browsers and the web**: faster WebAssembly kernels (relaxed SIMD's int8 dot product), several cores.
 - **WordPress**: a plugin that translates pages on the visitor's device.
-- **Mobile**: Swift and Kotlin bindings for iOS and Android.
+- **Mobile**: an ARM 32-bit kernel for older Android phones, an Android demo app.
 - **Windows and Linux** desktop packaging.
 - **GPU and neural engines**: Metal, Apple Neural Engine, Vulkan.
 - **x86 kernels** computing several rows per weight load, as the ARM ones do, measured on real AVX2 and VNNI CPUs.
