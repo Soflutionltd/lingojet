@@ -1,5 +1,7 @@
 # Lingojet
 
+[![CI](https://github.com/Soflutionltd/lingojet/actions/workflows/ci.yml/badge.svg)](https://github.com/Soflutionltd/lingojet/actions/workflows/ci.yml)
+
 **Instant translation that runs on the device.** No server, no API key, no cost per word, and nothing leaves the machine.
 
 Lingojet is a neural machine translation engine written in Rust. It runs the compact, CPU-optimized models published for Firefox Translations (about 35 MB per direction, 58 languages paired with English) and translates a whole email in a few hundredths of a second on a laptop.
@@ -41,9 +43,29 @@ let french = engine.translate_batch(&[
 ]);
 ```
 
-Long or multi-sentence text goes through `translate_long`, which splits it into sentences (Unicode UAX #29, CJK included) and keeps the original spacing.
+Long or multi-sentence text goes through `translate_long`, which splits it into sentences (Unicode UAX #29, CJK included) and keeps the original spacing. `translate_texts` does the same for several texts at once, the sentences of all of them in one batch across the cores.
 
 Two languages other than English are translated through English: chain two engines.
+
+## From C and other languages
+
+The `capi` feature builds Lingojet as a C library, the base for C++, Swift, Kotlin, Python, Node, PHP and any language with a C FFI: `cargo build --release --features capi,threads,icu-segmenter` gives a shared library (`liblingojet.so`, `.dylib`, `lingojet.dll`) and a static one (`liblingojet.a`, `lingojet.lib`), with the header [`include/lingojet.h`](include/lingojet.h).
+
+```c
+#include "lingojet.h"
+
+LingojetEngine *engine = lingojet_engine_load("model.enfr.intgemm.alphas.bin",
+                                              "vocab.enfr.spm", "vocab.enfr.spm");
+if (!engine) fprintf(stderr, "%s\n", lingojet_last_error());
+lingojet_engine_set_threads(engine, 0);  /* every core */
+
+char *french = lingojet_translate(engine, "Thanks for your message. See you Thursday.");
+puts(french);
+lingojet_string_free(french);
+lingojet_engine_free(engine);
+```
+
+Strings are UTF-8. A failing call returns NULL (or -1) and `lingojet_last_error()` says why; a Rust panic never crosses into C. One engine can serve several threads at once. On Windows the SIMD kernels are built with `clang-cl`, part of Visual Studio's LLVM tools.
 
 ## Features
 
@@ -54,6 +76,7 @@ Two languages other than English are translated through English: chain two engin
 | `icu-segmenter` | Unicode sentence splitting for long text |
 | `download` | Model discovery, verified local cache, pluggable HTTP client |
 | `net` | Built-in HTTPS client for `download` |
+| `capi` | The C interface, shared and static libraries |
 | `portable` | Scalar kernel only, no C++ toolchain |
 
 ## CPU kernels
@@ -101,6 +124,16 @@ What a direction weighs, from Mozilla's registry (December 2026):
 - An application may download only the directions its users need. A mail client reads with `xx-en` and `en-yy` and writes with the reverse, so it can fetch the writing direction the first time it is used.
 - Quality: on Mozilla's COMET benchmark (`evaluation/comet-results.md` in mozilla/firefox-translations-models), the English to French, Spanish, German, Italian and Portuguese models score 1.2 to 2.5 % below Google Translate.
 
+## Tests
+
+```bash
+python3 scripts/fetch_test_models.py
+LINGOJET_REQUIRE_MODELS=1 cargo test --release --features threads,icu-segmenter
+python3 scripts/c_smoke.py
+```
+
+The first command downloads the English to French and English to Russian models the end-to-end tests translate with (into `models/`, ignored by git). With `LINGOJET_REQUIRE_MODELS`, a missing model fails the tests instead of skipping them; with `LINGOJET_REQUIRE_SIMD`, a SIMD kernel that does not build fails the build. CI runs all of it on Linux, macOS and Windows, each on x86-64 and ARM, once per kernel the CPU runs.
+
 ## Roadmap: help wanted
 
 Lingojet aims to be the translation engine you can drop anywhere. Contributions are welcome on:
@@ -108,14 +141,14 @@ Lingojet aims to be the translation engine you can drop anywhere. Contributions 
 - **Browsers and the web**: an npm package on top of the WebAssembly build, a drop-in script for any website.
 - **WordPress**: a plugin that translates pages on the visitor's device.
 - **Mobile**: Swift and Kotlin bindings for iOS and Android.
-- **Windows and Linux** desktop builds and packaging.
+- **Windows and Linux** desktop packaging.
 - **GPU and neural engines**: Metal, Apple Neural Engine, Vulkan.
 - **x86 kernels** computing several rows per weight load, as the ARM ones do, measured on real AVX2 and VNNI CPUs.
 - **HTML-aware translation** that keeps markup intact.
 - **Smaller, faster models**: distillation and quantization recipes.
 - **Benchmarks** on more hardware and language pairs.
 
-Open an issue to discuss a direction before a large change. Every pull request runs `cargo test --all-features`.
+Open an issue to discuss a direction before a large change. Every pull request runs the CI above.
 
 ## License
 
