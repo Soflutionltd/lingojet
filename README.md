@@ -162,7 +162,7 @@ The models come from Lingojet's mirror of Mozilla's, [`lingojet-models`](https:/
 
 ## iOS, macOS and Android
 
-Swift and Kotlin bindings, generated with [UniFFI](https://github.com/mozilla/uniffi-rs) from [`bindings/lingojet-ffi`](bindings/lingojet-ffi), run the engine in the app, with its SIMD kernels (i8mm and dotprod on recent iPhones and 64-bit Android phones; 32-bit ARM phones run the slower scalar kernel). A `Translator` downloads its models once into a folder the app picks, then translates with no network; a pair without English goes through English. Every call blocks while it works: call it off the main thread.
+Swift and Kotlin bindings, generated with [UniFFI](https://github.com/mozilla/uniffi-rs) from [`bindings/lingojet-ffi`](bindings/lingojet-ffi), run the engine in the app, with its SIMD kernels (i8mm and dotprod on recent iPhones and 64-bit Android phones, NEON on 32-bit ones). A `Translator` downloads its models once into a folder the app picks, then translates with no network; a pair without English goes through English. Every call blocks while it works: call it off the main thread.
 
 ```swift
 import Lingojet
@@ -250,12 +250,13 @@ One build carries a kernel per instruction set (2 to 3 KB of code each) and uses
 | ARM with i8mm: Apple M2 and later, A15 and later, recent Android | `i8mm+neon64` (usdot) | exact |
 | ARM with dotprod: Apple M1, A13, A14, most Android since 2019 | `dotprod+neon64` (sdot) | exact |
 | Any 64-bit ARM | `arm64+neon` | exact |
+| 32-bit ARM with NEON: every armeabi-v7a Android device | `arm32+neon` | exact |
 | x86-64 with AVX-512 VNNI | `avx512vnni+avx512bw` | exact |
 | x86-64 with AVX-VNNI | `avxvnni` | exact |
 | x86-64 with AVX2 | `avx2` | exact |
 | Any x86-64 since 2006 (SSSE3) | `ssse3` | exact |
 
-"Exact" means the same integer sums as the scalar kernel, so the same translation on every CPU: `tests/gemm_parity.rs` checks every kernel the CPU runs against it, on adversarial inputs too. The ARM, AVX2 and SSSE3 kernels are Lingojet's own, on gemmology's weight layout: the ARM ones compute three rows per loaded weight register, the x86 ones two, and the x86 ones widen bytes to 16 bits before multiplying, where gemmology's (and Firefox's) sum two products in a 16-bit lane that saturates on extreme values.
+"Exact" means the same integer sums as the scalar kernel, so the same translation on every CPU: `tests/gemm_parity.rs` checks every kernel the CPU runs against it, on adversarial inputs too. The ARM, AVX2 and SSSE3 kernels are Lingojet's own, on gemmology's weight layout: the 64-bit ARM ones compute three rows per loaded weight register (the 32-bit one, with half the registers, one), the x86 ones two, and the x86 ones widen bytes to 16 bits before multiplying, where gemmology's (and Firefox's) sum two products in a 16-bit lane that saturates on extreme values.
 
 Measured on an Apple M2 Pro, which runs all the ARM kernels (English to French, 140 sentences, 1,692 words, `examples/kernel_bench.rs`, December 2026). Every kernel produced the same translation, byte for byte.
 
@@ -302,7 +303,7 @@ Lingojet aims to be the translation engine you can drop anywhere. Contributions 
 
 - **Browsers and the web**: faster WebAssembly kernels (relaxed SIMD's int8 dot product), several cores.
 - **WordPress**: a plugin that translates pages on the visitor's device.
-- **Mobile**: an ARM 32-bit kernel for older Android phones, an Android demo app.
+- **Mobile**: dotprod and i8mm for 32-bit Android on 64-bit chips, an Android demo app.
 - **Windows and Linux** desktop packaging.
 - **GPU and neural engines**: Metal, Apple Neural Engine, Vulkan.
 - **x86 kernels** computing several rows per weight load, as the ARM ones do, measured on real AVX2 and VNNI CPUs.
