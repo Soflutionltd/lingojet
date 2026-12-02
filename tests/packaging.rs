@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use lingojet::cache::{ensure_model, sha256_hex, zstd_decode, Cache};
 use lingojet::fetch::{status_is_retryable, Fetch, RetryPolicy};
 use lingojet::remote::{
-    fetch_records, language_matches, pairs, parse_records, records_url, Record,
+    fetch_records, files_root, language_matches, mozilla_records_url, pairs, parse_records,
+    parse_records_at, records_url, Record, CDN_ROOT, MIRROR,
 };
 
 mod common;
@@ -51,6 +52,7 @@ fn tiny_record(name: &str, file_type: &str, src: &str, trg: &str) -> Record {
         architecture: Some("base".into()),
         decompressed_hash: Some(TINY_HASH.into()),
         location: format!("cdn/{name}.zst"),
+        root: lingojet::remote::CDN_ROOT.into(),
     }
 }
 
@@ -717,7 +719,8 @@ mod route_download {
     /// A `MockFetch` serving the records body and every attachment as the tiny fixture.
     fn mock() -> MockFetch {
         let body = records_body();
-        let recs = parse_records(&body).unwrap();
+        // The files sit next to the records, as on Lingojet's mirror.
+        let recs = parse_records_at(&body, &files_root(&records_url())).unwrap();
         let mut m = MockFetch::new().route(&records_url(), body.into_bytes());
         for r in &recs {
             m = m.route(&r.cdn_url(), fixture("tiny.bin.zst"));
@@ -749,5 +752,62 @@ mod route_download {
         assert_eq!(files.len(), 2, "both pivot legs downloaded");
         assert!(cache.root().join("es-en").is_dir(), "es→en leg cached");
         assert!(cache.root().join("en-fr").is_dir(), "en→fr leg cached");
+    }
+}
+
+/// Lingojet's mirror first, Mozilla's servers when it does not answer.
+mod mirror {
+    use super::*;
+
+    const BODY: &str = r#"{"data":[{"name":"model.enfr","version":"3.0","fileType":"model","sourceLanguage":"en","targetLanguage":"fr","attachment":{"location":"fr/en-fr/3.0-base/model.enfr.zst"}}]}"#;
+
+    #[test]
+    fn files_sit_next_to_their_records_except_on_mozilla() {
+        assert_eq!(files_root(&format!("{MIRROR}/records.json")), MIRROR);
+        assert_eq!(
+            files_root("http://127.0.0.1:8080/fixtures/records.json"),
+            "http://127.0.0.1:8080/fixtures"
+        );
+        assert_eq!(files_root(&mozilla_records_url()), CDN_ROOT);
+    }
+
+    #[test]
+    fn the_mirror_serves_records_and_files() {
+        if std::env::var_os("LINGOJET_RECORDS_URL").is_some() {
+            return;
+        }
+        let mock = MockFetch::new().route(&records_url(), BODY.as_bytes().to_vec());
+        let records = fetch_records(&mock).expect("the mirror answers");
+        assert_eq!(
+            records[0].cdn_url(),
+            format!("{MIRROR}/fr/en-fr/3.0-base/model.enfr.zst")
+        );
+    }
+
+    #[test]
+    fn mozilla_stands_in_when_the_mirror_is_down() {
+        if std::env::var_os("LINGOJET_RECORDS_URL").is_some() {
+            return;
+        }
+        let mock = MockFetch::new().route(&mozilla_records_url(), BODY.as_bytes().to_vec());
+        let records = fetch_records(&mock).expect("Mozilla answers");
+        assert_eq!(
+            records[0].cdn_url(),
+            format!("{CDN_ROOT}/fr/en-fr/3.0-base/model.enfr.zst")
+        );
+        let nobody = MockFetch::new();
+        let error = fetch_records(&nobody).expect_err("nobody answers");
+        assert!(error.contains("Mozilla"), "{error}");
+    }
+
+    #[test]
+    fn parse_records_keeps_mozillas_cdn() {
+        let records = parse_records(BODY).unwrap();
+        assert_eq!(records[0].root, CDN_ROOT);
+        let records = parse_records_at(BODY, "https://example.test/").unwrap();
+        assert_eq!(
+            records[0].cdn_url(),
+            "https://example.test/fr/en-fr/3.0-base/model.enfr.zst"
+        );
     }
 }

@@ -5,6 +5,10 @@
 //! lex / srcvocab / trgvocab) tagged with `sourceLanguage` / `targetLanguage` /
 //! `version`, each carrying a zstd attachment on the settings CDN and the
 //! `decompressedHash` the cache verifies against.
+//!
+//! Lingojet serves its own copy of that collection (the same files, under the
+//! models' MPL 2.0 license) at [`MIRROR`]: native downloads read it first and
+//! fall back to Mozilla's servers only when it does not answer.
 
 use tinyjson::JsonValue;
 
@@ -13,6 +17,10 @@ pub const PROD_ENDPOINT: &str = "https://firefox.settings.services.mozilla.com";
 /// `translations-models` — matches `download_model.py`.
 pub const COLLECTION: &str = "translations-models-v2";
 pub const CDN_ROOT: &str = "https://firefox-settings-attachments.cdn.mozilla.net";
+/// Lingojet's mirror of the collection (Cloudflare R2): `records.json`, in the
+/// Remote Settings format with each attachment location relative to it, and
+/// the files at `<MIRROR>/<location>`.
+pub const MIRROR: &str = "https://lingojet-models.soflution.com";
 
 /// Environment override for the records endpoint. When set, [`records_url`]
 /// returns its value verbatim instead of the live production URL — the seam the
@@ -23,14 +31,33 @@ pub const CDN_ROOT: &str = "https://firefox-settings-attachments.cdn.mozilla.net
 pub const RECORDS_URL_ENV: &str = "LINGOJET_RECORDS_URL";
 
 /// The records endpoint for the model collection. Honors the
-/// [`RECORDS_URL_ENV`] override when set; otherwise the live production URL.
+/// [`RECORDS_URL_ENV`] override when set; otherwise Lingojet's [`MIRROR`].
 pub fn records_url() -> String {
     if let Ok(url) = std::env::var(RECORDS_URL_ENV) {
         if !url.is_empty() {
             return url;
         }
     }
+    format!("{MIRROR}/records.json")
+}
+
+/// Mozilla's own records endpoint: the fallback when the mirror is down.
+pub fn mozilla_records_url() -> String {
     format!("{PROD_ENDPOINT}/v1/buckets/main/collections/{COLLECTION}/records")
+}
+
+/// Where the attachments of the records at `url` are: Mozilla's CDN for
+/// Mozilla's endpoint, else the folder of the records file (a mirror, or a
+/// test fixture).
+pub fn files_root(url: &str) -> String {
+    if url.starts_with(PROD_ENDPOINT) {
+        return CDN_ROOT.to_string();
+    }
+    let path_start = url.find("://").map_or(0, |at| at + 3);
+    match url[path_start..].rfind('/') {
+        Some(slash) => url[..path_start + slash].to_string(),
+        None => url.to_string(),
+    }
 }
 
 /// One Remote Settings model-file record (the fields the CLI needs).
@@ -45,14 +72,16 @@ pub struct Record {
     pub architecture: Option<String>,
     /// SHA-256 of the *decompressed* file; the cache verifies against it.
     pub decompressed_hash: Option<String>,
-    /// Attachment path under the CDN root.
+    /// Attachment path under [`Record::root`].
     pub location: String,
+    /// Where the attachments are ([`CDN_ROOT`], or a mirror), no trailing slash.
+    pub root: String,
 }
 
 impl Record {
-    /// Full CDN URL of the (zstd-compressed) attachment.
+    /// Full URL of the (zstd-compressed) attachment.
     pub fn cdn_url(&self) -> String {
-        format!("{CDN_ROOT}/{}", self.location)
+        format!("{}/{}", self.root, self.location)
     }
 }
 
@@ -68,6 +97,11 @@ fn as_str(v: Option<&JsonValue>) -> Option<String> {
 /// are skipped rather than failing the whole parse — the collection carries
 /// unrelated shapes over time.
 pub fn parse_records(body: &str) -> Result<Vec<Record>, String> {
+    parse_records_at(body, CDN_ROOT)
+}
+
+/// [`parse_records`], with the attachments under `files` (see [`files_root`]).
+pub fn parse_records_at(body: &str, files: &str) -> Result<Vec<Record>, String> {
     let root: JsonValue = body.parse().map_err(|e| format!("invalid JSON: {e}"))?;
     let obj = match &root {
         JsonValue::Object(o) => o,
@@ -107,6 +141,7 @@ pub fn parse_records(body: &str) -> Result<Vec<Record>, String> {
             architecture: as_str(rec.get("architecture")),
             decompressed_hash: as_str(rec.get("decompressedHash")),
             location,
+            root: files.trim_end_matches('/').to_string(),
         });
     }
     Ok(out)
@@ -117,9 +152,19 @@ pub fn parse_records(body: &str) -> Result<Vec<Record>, String> {
 /// fetches the JSON itself and calls [`parse_records`] directly.
 #[cfg(feature = "download")]
 pub fn fetch_records(fetch: &dyn crate::fetch::Fetch) -> Result<Vec<Record>, String> {
-    let body = fetch.get(&records_url())?;
-    let text = String::from_utf8(body).map_err(|e| format!("records not UTF-8: {e}"))?;
-    parse_records(&text)
+    let read = |url: &str| -> Result<Vec<Record>, String> {
+        let body = fetch.get(url)?;
+        let text = String::from_utf8(body).map_err(|e| format!("records not UTF-8: {e}"))?;
+        parse_records_at(&text, &files_root(url))
+    };
+    let url = records_url();
+    match read(&url) {
+        Ok(records) => Ok(records),
+        // The mirror down: Mozilla's servers, which hold the same models.
+        Err(mirror) if url == format!("{MIRROR}/records.json") => read(&mozilla_records_url())
+            .map_err(|mozilla| format!("{mirror}; and Mozilla's servers: {mozilla}")),
+        Err(error) => Err(error),
+    }
 }
 
 /// Dotted-version sort key (`"3.1"` → `[3, 1]`); non-numeric parts sort as 0.
