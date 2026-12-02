@@ -337,6 +337,41 @@ jobs:
       - name: The generated loader and types are the ones committed
         run: git diff --exit-code bindings/node/index.js bindings/node/index.d.ts
 
+  arm32:
+    runs-on: ubuntu-latest
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+      LINGOJET_REQUIRE_SIMD: "1"
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS: -C target-feature=+neon
+      CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+      CXX_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-g++
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: A 32-bit ARM toolchain and qemu
+        run: sudo apt-get update -q && sudo apt-get install -yq g++-arm-linux-gnueabihf qemu-user > /dev/null
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: The NEON kernel matches the scalar one
+        run: cargo test --release --target armv7-unknown-linux-gnueabihf --features fast,threads --lib --test gemm_parity
+      - name: Translations identical to the native ones
+        run: |
+          cargo run --release --example translate_lines -- models/enfr < packages/lingojet/test/texts.txt > native.txt
+          cargo run --release --target armv7-unknown-linux-gnueabihf --example translate_lines -- models/enfr < packages/lingojet/test/texts.txt > arm32.txt
+          diff native.txt arm32.txt
+
   checks:
     runs-on: ubuntu-latest
     steps:
