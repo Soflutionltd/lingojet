@@ -207,6 +207,12 @@ fn main() {
         // GCC would otherwise fuse it into one multiply-add, which rounds once
         // and can flip a near-tie word of a translation.
         build.flag(flag_for("-ffp-contract=off"));
+        // GCC notes, on aarch64, that std::pair is passed differently since
+        // GCC 10.1 (in a vendored xsimd helper): irrelevant to code built by
+        // one compiler, whose exported functions take no std::pair.
+        if arch == "aarch64" && compiler.is_like_gnu() {
+            build.flag("-Wno-psabi");
+        }
         for flag in *flags {
             build.flag(flag_for(flag));
         }
