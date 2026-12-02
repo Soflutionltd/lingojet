@@ -70,7 +70,10 @@ fn main() {
         && target_features.split(',').any(|f| f == "simd128")
         && std::env::var_os("CARGO_FEATURE_PORTABLE").is_none();
     if wasm_simd128 {
+        // The SIMD kernel of this target is the Rust one: there is no native
+        // kernel to build, and nothing falls back to scalar.
         println!("cargo::rustc-cfg=fast_gemm");
+        return;
     }
 
     // When required, falling back to scalar is a build failure, not a warning.
