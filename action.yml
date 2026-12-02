@@ -33,6 +33,9 @@ runs:
     - name: Lingojet version
       id: version
       shell: bash
+      env:
+        LINGOJET_FROM: ${{ inputs.from }}
+        LINGOJET_TO: ${{ inputs.to }}
       run: |
         # The command is built from this action's own source, once per version.
         cd "$GITHUB_ACTION_PATH"
@@ -40,6 +43,8 @@ runs:
         hash=$(find Cargo.toml Cargo.lock build.rs src vendor -type f -print0 | sort -z | xargs -0 cat | sum | cut -c1-16)
         echo "hash=$hash" >> "$GITHUB_OUTPUT"
         echo "bin=$RUNNER_TOOL_CACHE/lingojet/$hash" >> "$GITHUB_OUTPUT"
+        # A cache key cannot hold commas.
+        echo "models=$(printf '%s-%s' "$LINGOJET_FROM" "$LINGOJET_TO" | tr -c 'A-Za-z0-9_-' '_')" >> "$GITHUB_OUTPUT"
 
     - name: Cache the command
       id: command
@@ -60,7 +65,7 @@ runs:
           ~/.cache/lingojet/models
           ~/Library/Caches/lingojet/models
           ~/AppData/Local/lingojet/models
-        key: lingojet-models-${{ runner.os }}-${{ inputs.from }}-${{ inputs.to }}
+        key: lingojet-models-${{ runner.os }}-${{ steps.version.outputs.models }}
         restore-keys: lingojet-models-${{ runner.os }}-
 
     - name: Translate
