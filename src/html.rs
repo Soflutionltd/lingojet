@@ -510,6 +510,26 @@ impl Page {
         }
     }
 
+    /// Add a script to the page's `<head>` (deferred), unless one with that
+    /// address is there already.
+    pub fn add_script(&self, src: &str) {
+        let present = self
+            .doc
+            .select("script[src]")
+            .nodes()
+            .iter()
+            .any(|script| script.attr("src").is_some_and(|value| &*value == src));
+        if present {
+            return;
+        }
+        if let Some(head) = self.doc.select("head").nodes().first() {
+            head.append_html(format!(
+                "<script src=\"{}\" defer></script>",
+                escape_attribute(src)
+            ));
+        }
+    }
+
     /// Set an attribute on `<body>` (`data-sveltekit-reload`, say).
     pub fn set_body_attribute(&self, name: &str, value: &str) {
         for body in self.doc.select("body").nodes() {

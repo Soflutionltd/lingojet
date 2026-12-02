@@ -43,6 +43,45 @@ pub struct SiteOptions {
     /// A site read from its address (`crate::crawl`), translated into
     /// standalone copies instead of folders next to its pages.
     pub remote: Option<Remote>,
+    /// Add the language switch (`lingojet-switch.js`) to the translated
+    /// pages, and to the originals of a built site with a site URL.
+    pub switch: bool,
+    /// How the switch shows the languages: `names`, `flags` or `both`.
+    pub switch_style: String,
+    /// The country of a language's flag, where the default does not suit:
+    /// `en:us,pt:br`.
+    pub switch_flags: String,
+}
+
+/// The file of the language switch, next to the translated pages.
+pub const SWITCH_FILE: &str = "lingojet-switch.js";
+
+/// The language switch script, its configuration filled in.
+fn switch_script(
+    options: &SiteOptions,
+    languages: &[String],
+    origin: &str,
+    target: &str,
+) -> String {
+    let source = include_str!("switch.js");
+    let quoted: Vec<String> = languages.iter().map(|lang| json_string(lang)).collect();
+    let config = format!(
+        "{{ from: {}, languages: [{}], origin: {}, target: {}, style: {}, flags: {} }}",
+        json_string(&options.from),
+        quoted.join(", "),
+        json_string(origin),
+        json_string(target),
+        json_string(&options.switch_style),
+        json_string(&options.switch_flags)
+    );
+    let start = source
+        .find("/*LINGOJET_CONFIG*/")
+        .map(|at| at + "/*LINGOJET_CONFIG*/".len());
+    let end = source.find("/*END*/");
+    match (start, end) {
+        (Some(start), Some(end)) => format!("{} {config} {}", &source[..start], &source[end..]),
+        _ => source.to_string(),
+    }
 }
 
 /// A live site read from its address: where its pages came from, and where
@@ -542,6 +581,12 @@ pub fn translate_site(
     if options.to.is_empty() {
         return Err("no language to translate into".to_string());
     }
+    if !["names", "flags", "both"].contains(&options.switch_style.as_str()) {
+        return Err(format!(
+            "the switch style is names, flags or both, not {:?}",
+            options.switch_style
+        ));
+    }
     for lang in &options.to {
         if !valid_lang(lang) {
             return Err(format!("not a language code: {lang:?}"));
@@ -590,6 +635,33 @@ pub fn translate_site(
         .map(|(lang, entries)| (lang.clone(), entries.clone()))
         .collect();
     let mut reports = Vec::new();
+
+    // The language switch: its configuration, and where each page finds it.
+    let languages: Vec<String> = std::iter::once(from.to_string())
+        .chain(targets.iter().cloned())
+        .collect();
+    let switch_setup: Option<(String, String)> = match (&options.remote, &options.site_url) {
+        _ if !options.switch => None,
+        (Some(remote), _) => Some((remote.origin.clone(), remote.target.clone())),
+        (None, Some(site)) => {
+            let root = format!("{}{base}", site.trim_end_matches('/'));
+            Some((
+                root.trim_end_matches('/').to_string(),
+                format!("{root}{{lang}}"),
+            ))
+        }
+        (None, None) => None,
+    };
+    let switch_src = |lang: &str| -> Option<String> {
+        let (origin, target) = switch_setup.as_ref()?;
+        Some(match &options.remote {
+            Some(_) => format!(
+                "{}/{SWITCH_FILE}",
+                target.replace("{lang}", lang).trim_end_matches('/')
+            ),
+            None => format!("{origin}/{SWITCH_FILE}"),
+        })
+    };
 
     // A site read from its address: its pages by path, for links between them.
     let read: HashMap<String, String> = options
@@ -736,11 +808,18 @@ pub fn translate_site(
                     rewrite_relative_strings(code, &|path| rewrite(path, false, page_path, lang))
                 });
             }
+            if let Some(src) = switch_src(lang) {
+                page.add_script(&src);
+            }
             let out = options
                 .remote
                 .as_ref()
                 .map_or(&options.dir, |remote| &remote.out);
             write_file(&out.join(lang).join(page_path), &page.html())?;
+        }
+        if let (Some((origin, target)), Some(remote)) = (&switch_setup, &options.remote) {
+            let script = switch_script(options, &languages, origin, target);
+            write_file(&remote.out.join(lang).join(SWITCH_FILE), &script)?;
         }
         report.seconds = started.elapsed().as_secs_f64();
         progress(&format!(
@@ -750,14 +829,31 @@ pub fn translate_site(
         reports.push(report);
     }
 
-    // The originals of a site read from its address stay where they are.
+    // The originals of a site read from its address stay where they are: its
+    // owner adds the switch to them, with the line given here.
     if options.site_url.is_some() && options.remote.is_none() {
         for (page_path, html) in &sources {
             let page = Page::parse(html);
             if let Some(links) = alternates(page_path) {
                 page.set_alternates(&links);
             }
+            if let Some(src) = switch_src(from) {
+                page.add_script(&src);
+            }
             write_file(&options.dir.join(page_path), &page.html())?;
+        }
+        if let Some((origin, target)) = &switch_setup {
+            write_file(
+                &options.dir.join(SWITCH_FILE),
+                &switch_script(options, &languages, origin, target),
+            )?;
+        }
+    }
+    if options.remote.is_some() {
+        if let Some(src) = targets.first().and_then(|lang| switch_src(lang)) {
+            progress(&format!(
+                "add this line to every page of the original site, for the language switch and the redirect:\n  <script src=\"{src}\" defer></script>"
+            ));
         }
     }
     write_file(

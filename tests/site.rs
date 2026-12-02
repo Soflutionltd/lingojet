@@ -59,6 +59,9 @@ fn a_site_is_translated_once_and_corrections_win() {
         base: "/".to_string(),
         memory_dir: dir.join(".lingojet"),
         remote: None,
+        switch: false,
+        switch_style: "names".to_string(),
+        switch_flags: String::new(),
     };
     let loads = Cell::new(0);
     let load = |from: &str, to: &str| {
@@ -144,6 +147,9 @@ fn bad_options_are_refused() {
         base: "/".to_string(),
         memory_dir: dir.join(".lingojet"),
         remote: None,
+        switch: false,
+        switch_style: "names".to_string(),
+        switch_flags: String::new(),
     };
     let load = |_: &str, _: &str| -> Result<Translation, String> { Err("not called".to_string()) };
     assert!(translate_site(&options("en", &[]), &load, &|_| {}).is_err());

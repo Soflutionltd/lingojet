@@ -155,6 +155,9 @@ fn a_live_site_is_read_and_translated_into_a_standalone_copy() {
             pages: crawled.pages,
             out: dir.join("out"),
         }),
+        switch: true,
+        switch_style: "both".to_string(),
+        switch_flags: "en:us".to_string(),
     };
     let load = |_: &str, _: &str| Engine::load(MODEL, VOCAB, VOCAB).map(Translation::Direct);
     let reports = translate_site(&options, &load, &|_| {}).expect("the site is translated");
@@ -216,6 +219,25 @@ fn a_live_site_is_read_and_translated_into_a_standalone_copy() {
     assert!(
         about.contains(r#"href="https://fr.example.test/blog/first-post/""#),
         "relative link resolved from /about: {about}"
+    );
+    // The language switch: next to the copy, configured, and on every translated page.
+    let switch = read(&dir.join("out/fr/lingojet-switch.js"));
+    assert!(
+        switch.contains(&format!(r#"origin: "{origin}""#)),
+        "{switch}"
+    );
+    assert!(
+        switch.contains(r#"target: "https://{lang}.example.test""#),
+        "{switch}"
+    );
+    assert!(switch.contains(r#"languages: ["en", "fr"]"#), "{switch}");
+    assert!(
+        switch.contains(r#"style: "both", flags: "en:us""#),
+        "{switch}"
+    );
+    assert!(
+        home.contains(r#"<script src="https://fr.example.test/lingojet-switch.js" defer"#),
+        "{home}"
     );
     // The site's own folder is not written to.
     assert!(!dir.join("source/fr").exists());

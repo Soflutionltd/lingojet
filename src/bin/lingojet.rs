@@ -38,6 +38,13 @@ Options:
   --target <url>      Live site: the address of a copy, {lang} for its language
                       [default: https://{lang}.<the site's host>]
   --max-pages <n>     Live site: pages read at most [default: 2000]
+  --no-switch         No language switch: by default, the translated pages
+                      show one (and so do the originals, with --site-url),
+                      and a visitor whose browser asks for a language the
+                      site has goes to it, once
+  --switch-style <s>  The switch shows names (default), flags, or both
+  --switch-flags <f>  The country of a flag, where the default does not
+                      suit: en:us,pt:br
   -h, --help          Show this help
   -V, --version       Show the version
 
@@ -49,6 +56,9 @@ struct Args {
     out: PathBuf,
     target: Option<String>,
     max_pages: usize,
+    switch: bool,
+    switch_style: String,
+    switch_flags: String,
     from: String,
     to: Vec<String>,
     site_url: Option<String>,
@@ -74,6 +84,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut out = PathBuf::from("lingojet-site");
     let mut target = None;
     let mut max_pages = 2000;
+    let mut switch = true;
+    let mut switch_style = "names".to_string();
+    let mut switch_flags = String::new();
     while let Some(arg) = rest.next() {
         let mut value = |name: &str| {
             rest.next()
@@ -101,6 +114,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     .map_err(|_| "--threads needs a number".to_string())?
             }
             "--out" => out = PathBuf::from(value("--out")?),
+            "--no-switch" => switch = false,
+            "--switch-style" => switch_style = value("--switch-style")?,
+            "--switch-flags" => switch_flags = value("--switch-flags")?,
             "--target" => target = Some(value("--target")?),
             "--max-pages" => {
                 max_pages = value("--max-pages")?
@@ -117,6 +133,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
         out,
         target,
         max_pages,
+        switch,
+        switch_style,
+        switch_flags,
         from: from.ok_or("--from is missing")?,
         to: to.ok_or("--to is missing")?,
         site_url,
@@ -254,6 +273,9 @@ fn main() -> ExitCode {
         base: args.base,
         memory_dir: args.memory,
         remote,
+        switch: args.switch,
+        switch_style: args.switch_style,
+        switch_flags: args.switch_flags,
     };
     let threads = args.threads;
     let fetch = NetworkFetch::new();
