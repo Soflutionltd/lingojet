@@ -224,6 +224,42 @@ jobs:
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for r, ds in json.load(sys.stdin)["devices"].items() if "iOS" in r for d in ds if d["name"].startswith("iPhone")))')
           xcodebuild test -scheme Lingojet -destination "platform=iOS Simulator,id=$device"
 
+  kotlin:
+    runs-on: ubuntu-latest
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: The Android NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "platforms;android-36" > /dev/null
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: Build the AAR
+        run: bindings/android/build.sh
+      - name: The generated Kotlin is the one committed
+        run: git diff --exit-code bindings/android/lingojet/src/main/kotlin
+      - name: Kotlin tests
+        working-directory: bindings/android
+        run: ./gradlew :lingojet:testDebugUnitTest
+
   checks:
     runs-on: ubuntu-latest
     steps:
