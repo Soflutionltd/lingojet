@@ -60,6 +60,18 @@ Two languages other than English are translated through English: chain two engin
 
 Lingojet runs Marian int8 models in the format Firefox Translations ships. Models are not part of this repository. Host the files you depend on yourself rather than relying on Firefox's own servers, which are provisioned for Firefox.
 
+What a direction weighs, from Mozilla's registry (December 2026):
+
+| Architecture | Model | Vocabulary | Pairs released |
+|---|---|---|---|
+| `base-memory` | 31.6 MB | 0.8 MB | 67 |
+| `tiny` | about 17 MB | 0.8 MB | 45 |
+
+- Mozilla releases one architecture per pair: `tiny` where it has no `base-memory` model (Danish, Swedish, Turkish, Hindi and others). Only en-az, en-ta, hu-en and ru-en offer both, so `tiny` is not a smaller option for French, German, Spanish or Italian.
+- The lexical shortlist (`lex.*`, 4.4 to 4.8 MB) is optional. Shared by a batch of sentences, it makes the engine pick wrong words, so leave it out and save the download.
+- Download only the directions a user needs. A mail client reads with `xx-en` and `en-yy` and writes with the reverse: fetch the writing direction the first time it is used. Courly does this, at about 32 MB per language.
+- Quality: on Mozilla's COMET benchmark (`evaluation/comet-results.md` in mozilla/firefox-translations-models), the English to French, Spanish, German, Italian and Portuguese models score 1.2 to 2.5 % below Google Translate.
+
 ## Roadmap: help wanted
 
 Lingojet aims to be the translation engine you can drop anywhere. Contributions are welcome on:
