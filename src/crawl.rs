@@ -3,35 +3,46 @@
 //! by one, from its home page, its sitemap and the links between them, and
 //! saved as files that `site` translates like a built site.
 //!
-//! Only the site's own pages are read (same scheme and host), only HTML,
-//! never what its `robots.txt` asks robots not to read, and never more than
-//! the page limit. A page is saved where a static host serves its address:
-//! `/` as `index.html`, `/blog/post/` and `/blog/post` as
-//! `blog/post/index.html`, `/about.html` as `about.html`; `pages.json`
-//! keeps the address of each file.
+//! - Only the site's own pages (same scheme, host and port; a home page that
+//!   redirects to another host, as `http` to `https` or `example.com` to
+//!   `www.example.com`, moves the site there), only HTML, never what its
+//!   `robots.txt` keeps robots out of, and never more than the page limit.
+//! - A page that fails (an error, a timeout, too big) is skipped and said; only
+//!   a home page that fails stops the reading, and the pages of the last
+//!   reading are then kept.
+//! - A page is saved where a static host serves its address: `/` as
+//!   `index.html`, `/blog/post/` and `/blog/post` as `blog/post/index.html`,
+//!   `/about.html` as `about.html`; one whose file would clash with another's
+//!   (`/x.html` and `/x.html/more`, or `/A` and `/a`) is skipped and said.
+//! - `pages.json` keeps the address of each file, and the addresses that
+//!   redirected to a page.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use tinyjson::JsonValue;
 
 /// What a fetch returned: the final address after redirects, the content
-/// type, and the body.
+/// type, and the body as text (see [`decode`]).
 pub struct Fetched {
     pub url: String,
     pub content_type: String,
     pub body: String,
 }
 
-/// Fetches one address (`None`: not found, or not worth reading).
+/// Fetches one address: `Ok(None)` for a missing page or a type not worth
+/// reading, `Err` for a failure.
 pub type Get<'a> = &'a dyn Fn(&str) -> Result<Option<Fetched>, String>;
 
 /// A site read from its address.
 pub struct Crawled {
-    /// `https://example.com`: scheme and host, no slash.
+    /// `https://example.com`: scheme and host (and a port that is not the
+    /// scheme's), no slash.
     pub origin: String,
     /// The pages, as (file relative to the folder, address path).
     pub pages: BTreeMap<String, String>,
+    /// Address paths that redirected to a page read, with that page's path.
+    pub aliases: BTreeMap<String, String>,
 }
 
 const MANIFEST: &str = "pages.json";
@@ -40,15 +51,30 @@ const SKIPPED_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "css", "js", "mjs", "json", "xml", "txt", "woff", "woff2", "ttf", "otf", "eot",
     "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "rss", "atom",
 ];
+/// Sitemaps read at most (an index of indexes could go on).
+const MAX_SITEMAPS: usize = 50;
 
-/// `https://example.com` from any address on that site, or `None`.
+/// `https://example.com` from any address on that site, or `None`: scheme and
+/// host in lower case, without the scheme's own port.
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let host = rest.split(['/', '?', '#']).next()?;
-    (!host.is_empty()).then(|| format!("{scheme}://{}", host.to_ascii_lowercase()))
+    let host = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    let host = host
+        .rsplit_once('@')
+        .map_or(host.as_str(), |(_, host)| host);
+    let host = match (
+        scheme.as_str(),
+        host.strip_suffix(":443"),
+        host.strip_suffix(":80"),
+    ) {
+        ("https", Some(bare), _) | ("http", _, Some(bare)) => bare,
+        _ => host,
+    };
+    (!host.is_empty() && !host.starts_with('.')).then(|| format!("{scheme}://{host}"))
 }
 
 /// The path of an address on `origin` (`/blog/post`), without query or
@@ -57,13 +83,25 @@ fn path_on(origin: &str, url: &str) -> Option<String> {
     if origin_of(url)? != origin {
         return None;
     }
-    let after = &url[origin.len()..];
-    let path = after.split(['?', '#']).next().unwrap_or("");
-    Some(if path.is_empty() {
+    let after = url.split_once("://")?.1;
+    let start = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let path = after[start..].split(['?', '#']).next().unwrap_or("");
+    Some(if path.starts_with('/') {
+        path.to_string()
+    } else {
+        "/".to_string()
+    })
+}
+
+/// A page's path as an identity: without its trailing slash (`/a` and `/a/`
+/// are one page).
+pub fn page_key(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
         "/".to_string()
     } else {
-        path.to_string()
-    })
+        trimmed.to_string()
+    }
 }
 
 /// Resolve a link found on the page at `base` (an absolute address) into an
@@ -116,21 +154,26 @@ pub fn absolute(base: &str, link: &str) -> Option<String> {
     Some(format!("{origin}{normal}{tail}"))
 }
 
-/// The file a static host serves an address path from.
-pub fn file_for(path: &str) -> String {
-    let path = path.trim_start_matches('/');
+/// The file a static host serves an address path from, or `None` for a path
+/// that cannot be a file here (`..`, a NUL, a backslash, once decoded).
+pub fn file_for(path: &str) -> Option<String> {
+    let decoded = crate::site::percent_decoded(path);
+    let path = decoded.trim_start_matches('/');
+    if path.split('/').any(|part| part == ".." || part == ".") || path.contains(['\0', '\\']) {
+        return None;
+    }
     if path.is_empty() {
-        return "index.html".to_string();
+        return Some("index.html".to_string());
     }
     if path.ends_with('/') {
-        return format!("{path}index.html");
+        return Some(format!("{path}index.html"));
     }
     let last = path.rsplit('/').next().unwrap_or(path);
-    if last.ends_with(".html") || last.ends_with(".htm") {
+    Some(if last.ends_with(".html") || last.ends_with(".htm") {
         path.to_string()
     } else {
         format!("{path}/index.html")
-    }
+    })
 }
 
 fn worth_reading(path: &str) -> bool {
@@ -143,39 +186,88 @@ fn worth_reading(path: &str) -> bool {
     }
 }
 
-/// The paths `robots.txt` keeps every robot out of (`User-agent: *`).
-fn disallowed(robots: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut everyone = false;
-    let mut in_group = false;
-    for line in robots.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
-        match key.as_str() {
-            "user-agent" => {
-                if !in_group {
-                    everyone = false;
-                }
-                in_group = true;
-                everyone |= value == "*";
-            }
-            "disallow" => {
-                in_group = false;
-                if everyone && !value.is_empty() {
-                    out.push(value.to_string());
-                }
-            }
-            _ => in_group = false,
-        }
-    }
-    out
+/// The `robots.txt` rules every robot follows (`User-agent: *`), read as
+/// Google reads them: `*` matches anything, `$` the end, and the longest
+/// matching rule wins, `Allow` on a tie.
+struct Robots {
+    rules: Vec<(bool, String)>,
 }
 
-/// The addresses a sitemap (or sitemap index) lists, in `<loc>` elements.
-fn locations(xml: &str) -> Vec<String> {
+impl Robots {
+    fn parse(text: &str) -> Robots {
+        let mut rules = Vec::new();
+        let mut everyone = false;
+        let mut agents_open = false;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+            match key.as_str() {
+                "user-agent" => {
+                    if !agents_open {
+                        everyone = false;
+                    }
+                    agents_open = true;
+                    everyone |= value == "*";
+                }
+                "allow" | "disallow" => {
+                    agents_open = false;
+                    if everyone && !value.is_empty() {
+                        rules.push((key == "allow", value.to_string()));
+                    }
+                }
+                _ => agents_open = false,
+            }
+        }
+        Robots { rules }
+    }
+
+    fn matches(pattern: &str, path: &str) -> bool {
+        let (pattern, anchored) = match pattern.strip_suffix('$') {
+            Some(bare) => (bare, true),
+            None => (pattern, false),
+        };
+        let pieces: Vec<&str> = pattern.split('*').collect();
+        let first = pieces[0];
+        if !path.starts_with(first) {
+            return false;
+        }
+        if pieces.len() == 1 {
+            return !anchored || path.len() == first.len();
+        }
+        let mut at = first.len();
+        for (index, piece) in pieces.iter().enumerate().skip(1) {
+            if index == pieces.len() - 1 && anchored {
+                return path.len() >= at + piece.len() && path.ends_with(piece);
+            }
+            match path[at..].find(piece) {
+                Some(found) => at += found + piece.len(),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    fn allows(&self, path: &str) -> bool {
+        let mut best: Option<(usize, bool)> = None;
+        for (allow, pattern) in &self.rules {
+            if Robots::matches(pattern, path) {
+                let length = pattern.len();
+                best = match best {
+                    Some((l, a)) if l > length || (l == length && a) => Some((l, a)),
+                    _ => Some((length, *allow)),
+                };
+            }
+        }
+        best.is_none_or(|(_, allow)| allow)
+    }
+}
+
+/// The addresses a sitemap lists, and whether they are sitemaps themselves
+/// (a sitemap index) rather than pages.
+fn locations(xml: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some(open) = rest.find("<loc>") {
@@ -185,14 +277,15 @@ fn locations(xml: &str) -> Vec<String> {
         };
         let url = after[..close]
             .trim()
-            .replace("&amp;", "&")
             .trim_start_matches("<![CDATA[")
             .trim_end_matches("]]>")
+            .replace("&amp;", "&")
+            .trim()
             .to_string();
         out.push(url);
         rest = &after[close + 6..];
     }
-    out
+    (out, xml.contains("<sitemapindex"))
 }
 
 /// The links of a page: `href` of `a` and `area`.
@@ -205,8 +298,49 @@ fn links(html: &str) -> Vec<String> {
         .collect()
 }
 
-/// Read the site at `start`, at most `max_pages` pages, into `dir` (emptied
-/// first). `get` fetches an address.
+/// A fetched body as text: in the charset its content type names, else the
+/// one its `<meta>` names, else UTF-8; bytes that do not decode become U+FFFD.
+pub fn decode(bytes: &[u8], content_type: &str) -> String {
+    let named = |text: &str| -> Option<&'static encoding_rs::Encoding> {
+        let lower = text.to_ascii_lowercase();
+        let at = lower.find("charset=")? + "charset=".len();
+        let label: String = lower[at..]
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+            .collect();
+        encoding_rs::Encoding::for_label(label.as_bytes())
+    };
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]);
+    let encoding = named(content_type)
+        .or_else(|| named(&head))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(bytes).0.into_owned()
+}
+
+/// Whether `file` can sit next to the files already taken: neither a file
+/// where a folder of it is, nor a folder where it is a file, whatever the case.
+fn fits(file: &str, files: &HashSet<String>, folders: &HashSet<String>) -> bool {
+    let lower = file.to_lowercase();
+    if files.contains(&lower) || folders.contains(&lower) {
+        return false;
+    }
+    let parts: Vec<&str> = lower.split('/').collect();
+    (1..parts.len()).all(|end| !files.contains(&parts[..end].join("/")))
+}
+
+fn take(file: &str, files: &mut HashSet<String>, folders: &mut HashSet<String>) {
+    let lower = file.to_lowercase();
+    let parts: Vec<&str> = lower.split('/').collect();
+    for end in 1..parts.len() {
+        folders.insert(parts[..end].join("/"));
+    }
+    files.insert(lower);
+}
+
+/// Read the site at `start`, at most `max_pages` pages, into `dir`. `get`
+/// fetches an address. The pages of an earlier reading in `dir` are replaced
+/// only once this one has read at least the home page.
 pub fn crawl(
     start: &str,
     max_pages: usize,
@@ -214,45 +348,56 @@ pub fn crawl(
     get: Get,
     progress: &dyn Fn(&str),
 ) -> Result<Crawled, String> {
-    let origin = origin_of(start).ok_or_else(|| format!("not a web address: {start:?}"))?;
-    if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let mut origin = origin_of(start).ok_or_else(|| format!("not a web address: {start:?}"))?;
+    let start_path = path_on(&origin, start).unwrap_or_else(|| "/".to_string());
+    // The home page first: it may move the site (http to https, the bare domain to www).
+    let home = get(&format!("{origin}{start_path}"))?
+        .ok_or_else(|| format!("{start}: no HTML page there"))?;
+    if let Some(moved) = origin_of(&home.url).filter(|moved| *moved != origin) {
+        progress(&format!("{origin} redirects to {moved}: reading {moved}"));
+        origin = moved;
     }
-    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let blocked = match get(&format!("{origin}/robots.txt"))? {
-        Some(robots) => disallowed(&robots.body),
-        None => Vec::new(),
+    let robots = match get(&format!("{origin}/robots.txt")) {
+        Ok(Some(text)) => Robots::parse(&text.body),
+        _ => Robots { rules: Vec::new() },
     };
-    let allowed = |path: &str| {
-        !blocked
-            .iter()
-            .any(|prefix| path.starts_with(prefix.as_str()))
-    };
+
+    let partial: PathBuf = dir.with_extension("partial");
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial)
+            .map_err(|error| format!("{}: {error}", partial.display()))?;
+    }
+    std::fs::create_dir_all(&partial).map_err(|error| format!("{}: {error}", partial.display()))?;
 
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut enqueue = |url: &str, queue: &mut VecDeque<String>| {
         if let Some(path) = path_on(&origin, url) {
-            if worth_reading(&path) && allowed(&path) && seen.insert(path.clone()) {
+            if worth_reading(&path) && robots.allows(&path) && seen.insert(page_key(&path)) {
                 queue.push_back(path);
             }
         }
     };
-    let start_path = path_on(&origin, start).unwrap_or_else(|| "/".to_string());
-    enqueue(&format!("{origin}{start_path}"), &mut queue);
-    // The sitemap, and the sitemaps a sitemap index lists.
+    let home_path = path_on(&origin, &home.url).unwrap_or_else(|| "/".to_string());
+    enqueue(&format!("{origin}{home_path}"), &mut queue);
     let mut maps = vec![format!("{origin}/sitemap.xml")];
     let mut read_maps = 0;
     while let Some(map) = maps.pop() {
-        if read_maps >= 50 {
+        if read_maps >= MAX_SITEMAPS {
             break;
         }
         read_maps += 1;
-        let Some(xml) = get(&map)? else {
-            continue;
+        let xml = match get(&map) {
+            Ok(Some(xml)) => xml,
+            Ok(None) => continue,
+            Err(error) => {
+                progress(&format!("skipped the sitemap {map}: {error}"));
+                continue;
+            }
         };
-        for url in locations(&xml.body) {
-            if url.ends_with(".xml") || url.contains("sitemap") {
+        let (listed, index) = locations(&xml.body);
+        for url in listed {
+            if index {
                 if path_on(&origin, &url).is_some() {
                     maps.push(url);
                 }
@@ -263,67 +408,114 @@ pub fn crawl(
     }
 
     let mut pages: BTreeMap<String, String> = BTreeMap::new();
+    let mut by_key: HashMap<String, String> = HashMap::new();
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut files: HashSet<String> = HashSet::new();
+    let mut folders: HashSet<String> = HashSet::new();
+    let mut first = Some(home);
     while let Some(path) = queue.pop_front() {
         if pages.len() >= max_pages {
             progress(&format!("stopped at {max_pages} pages (--max-pages)"));
             break;
         }
         let url = format!("{origin}{path}");
-        let Some(page) = get(&url)? else {
-            continue;
+        let page = match first.take() {
+            Some(home) => home,
+            None => match get(&url) {
+                Ok(Some(page)) => page,
+                Ok(None) => continue,
+                Err(error) => {
+                    progress(&format!("skipped {url}: {error}"));
+                    continue;
+                }
+            },
         };
-        if !page.content_type.to_ascii_lowercase().contains("text/html") {
+        if !page.content_type.to_ascii_lowercase().contains("html") {
             continue;
         }
-        // A redirect to another page of the site is read there.
         let Some(final_path) = path_on(&origin, &page.url) else {
             continue;
         };
-        let file = file_for(&final_path);
-        if !files.insert(file.clone()) {
+        // An address that redirected to a page read is that page.
+        if let Some(known) = by_key.get(&page_key(&final_path)) {
+            if page_key(known) != page_key(&path) {
+                aliases.insert(path.clone(), known.clone());
+            }
             continue;
         }
+        let Some(file) = file_for(&final_path) else {
+            progress(&format!("skipped {url}: not a path a file can have"));
+            continue;
+        };
+        if !fits(&file, &files, &folders) {
+            progress(&format!(
+                "skipped {url}: its file {file} clashes with another page's"
+            ));
+            continue;
+        }
+        take(&file, &mut files, &mut folders);
         for link in links(&page.body) {
             if let Some(next) = absolute(&page.url, &link) {
                 enqueue(&next, &mut queue);
             }
         }
-        let target = dir.join(&file);
+        let target = partial.join(&file);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("{}: {error}", parent.display()))?;
         }
         std::fs::write(&target, &page.body)
             .map_err(|error| format!("{}: {error}", target.display()))?;
+        by_key.insert(page_key(&final_path), final_path.clone());
+        if page_key(&final_path) != page_key(&path) {
+            aliases.insert(path.clone(), final_path.clone());
+        }
         pages.insert(file, final_path);
         if pages.len().is_multiple_of(25) {
             progress(&format!("{} pages read", pages.len()));
         }
     }
     if pages.is_empty() {
+        std::fs::remove_dir_all(&partial)
+            .map_err(|error| format!("{}: {error}", partial.display()))?;
         return Err(format!("no HTML page could be read at {start}"));
     }
     progress(&format!("{} pages read from {origin}", pages.len()));
-    let manifest: std::collections::HashMap<String, JsonValue> = [
-        ("origin".to_string(), JsonValue::String(origin.clone())),
+    let crawled = Crawled {
+        origin,
+        pages,
+        aliases,
+    };
+    write_manifest(&partial, &crawled)?;
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    std::fs::rename(&partial, dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    Ok(crawled)
+}
+
+fn write_manifest(dir: &Path, crawled: &Crawled) -> Result<(), String> {
+    let object = |map: &BTreeMap<String, String>| {
+        JsonValue::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), JsonValue::String(value.clone())))
+                .collect(),
+        )
+    };
+    let manifest: HashMap<String, JsonValue> = [
         (
-            "pages".to_string(),
-            JsonValue::Object(
-                pages
-                    .iter()
-                    .map(|(file, path)| (file.clone(), JsonValue::String(path.clone())))
-                    .collect(),
-            ),
+            "origin".to_string(),
+            JsonValue::String(crawled.origin.clone()),
         ),
+        ("pages".to_string(), object(&crawled.pages)),
+        ("aliases".to_string(), object(&crawled.aliases)),
     ]
     .into_iter()
     .collect();
     let json = JsonValue::Object(manifest)
         .stringify()
         .map_err(|error| format!("{MANIFEST}: {error}"))?;
-    std::fs::write(dir.join(MANIFEST), json).map_err(|error| format!("{MANIFEST}: {error}"))?;
-    Ok(Crawled { origin, pages })
+    std::fs::write(dir.join(MANIFEST), json).map_err(|error| format!("{MANIFEST}: {error}"))
 }
 
 /// A site read earlier into `dir`, from its `pages.json`.
@@ -340,19 +532,22 @@ pub fn read_crawled(dir: &Path) -> Result<Crawled, String> {
     let Some(JsonValue::String(origin)) = fields.get("origin") else {
         return Err(format!("{}: no origin", path.display()));
     };
-    let Some(JsonValue::Object(list)) = fields.get("pages") else {
-        return Err(format!("{}: no pages", path.display()));
+    let strings = |key: &str| -> BTreeMap<String, String> {
+        match fields.get(key) {
+            Some(JsonValue::Object(list)) => list
+                .iter()
+                .filter_map(|(file, path)| match path {
+                    JsonValue::String(path) => Some((file.clone(), path.clone())),
+                    _ => None,
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        }
     };
-    let pages = list
-        .iter()
-        .filter_map(|(file, path)| match path {
-            JsonValue::String(path) => Some((file.clone(), path.clone())),
-            _ => None,
-        })
-        .collect();
     Ok(Crawled {
         origin: origin.clone(),
-        pages,
+        pages: strings("pages"),
+        aliases: strings("aliases"),
     })
 }
 
@@ -382,34 +577,81 @@ mod tests {
         assert_eq!(absolute(base, "mailto:hi@example.com"), None);
         assert_eq!(absolute(base, "#top"), None);
         assert_eq!(
-            absolute(base, "HTTPS://Example.com/x").as_deref(),
-            Some("HTTPS://Example.com/x")
-        );
-        assert_eq!(
             path_on("https://example.com", "https://example.com"),
             Some("/".to_string())
         );
+        assert_eq!(
+            path_on("https://example.com", "HTTPS://Example.COM:443/x"),
+            Some("/x".to_string())
+        );
         assert_eq!(path_on("https://example.com", "https://other.com/x"), None);
+        assert_eq!(
+            origin_of("http://Example.com:80/a").as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(
+            origin_of("https://example.com:8443/").as_deref(),
+            Some("https://example.com:8443")
+        );
+        assert_eq!(origin_of("https://../x"), None);
     }
 
     #[test]
-    fn pages_go_where_a_static_host_serves_them() {
-        assert_eq!(file_for("/"), "index.html");
-        assert_eq!(file_for("/blog/post/"), "blog/post/index.html");
-        assert_eq!(file_for("/blog/post"), "blog/post/index.html");
-        assert_eq!(file_for("/about.html"), "about.html");
+    fn pages_go_where_a_static_host_serves_them_and_never_outside() {
+        assert_eq!(file_for("/").as_deref(), Some("index.html"));
+        assert_eq!(
+            file_for("/blog/post/").as_deref(),
+            Some("blog/post/index.html")
+        );
+        assert_eq!(
+            file_for("/blog/post").as_deref(),
+            Some("blog/post/index.html")
+        );
+        assert_eq!(file_for("/about.html").as_deref(), Some("about.html"));
+        assert_eq!(file_for("/caf%C3%A9").as_deref(), Some("café/index.html"));
+        assert_eq!(file_for("/a/%2e%2e/%2e%2e/etc"), None);
+        assert_eq!(file_for("/a/../b"), None);
         assert!(worth_reading("/blog/post"));
         assert!(!worth_reading("/wp-content/logo.PNG"));
+        let (mut files, mut folders) = (HashSet::new(), HashSet::new());
+        take("x.html", &mut files, &mut folders);
+        assert!(!fits("x.html/sub/index.html", &files, &folders));
+        take("a/index.html", &mut files, &mut folders);
+        assert!(!fits("A/index.html", &files, &folders));
+        assert!(!fits("a", &files, &folders));
+        assert!(fits("b/index.html", &files, &folders));
     }
 
     #[test]
-    fn robots_and_sitemaps_are_read() {
-        let robots = "User-agent: Googlebot\nDisallow: /nogoogle\n\nUser-agent: *\nDisallow: /wp-admin/\nDisallow:\n";
-        assert_eq!(disallowed(robots), vec!["/wp-admin/".to_string()]);
-        let xml = "<urlset><url><loc>https://example.com/a</loc></url><url><loc> https://example.com/b?x=1&amp;y=2 </loc></url></urlset>";
+    fn robots_are_read_as_google_reads_them() {
+        let robots = Robots::parse(
+            "User-agent: Googlebot\nDisallow: /nogoogle\n\nUser-agent: *\nDisallow: /wp-admin/\nAllow: /wp-admin/admin-ajax.php\nDisallow: /*/private/\nDisallow: /*.pdf$\nDisallow:\n",
+        );
+        assert!(robots.allows("/nogoogle"));
+        assert!(!robots.allows("/wp-admin/options.php"));
+        assert!(robots.allows("/wp-admin/admin-ajax.php"));
+        assert!(!robots.allows("/shop/private/page"));
+        assert!(!robots.allows("/files/guide.pdf"));
+        assert!(robots.allows("/files/guide.pdf.html"));
+        assert!(robots.allows("/"));
+        let (urls, index) = locations("<urlset><url><loc>https://example.com/a</loc></url><url><loc> https://example.com/b?x=1&amp;y=2 </loc></url></urlset>");
         assert_eq!(
-            locations(xml),
+            urls,
             vec!["https://example.com/a", "https://example.com/b?x=1&y=2"]
         );
+        assert!(!index);
+        let (maps, index) = locations("<sitemapindex><sitemap><loc>https://example.com/sitemap-pages.xml</loc></sitemap></sitemapindex>");
+        assert_eq!(maps.len(), 1);
+        assert!(index);
+    }
+
+    #[test]
+    fn bodies_decode_in_their_charset() {
+        assert_eq!(decode(b"caf\xe9", "text/html; charset=iso-8859-1"), "café");
+        assert_eq!(
+            decode(b"<meta charset=\"windows-1252\"><p>\x93ok\x94", "text/html"),
+            "<meta charset=\"windows-1252\"><p>\u{201c}ok\u{201d}"
+        );
+        assert_eq!(decode("café".as_bytes(), "text/html"), "café");
     }
 }

@@ -62,11 +62,27 @@ fn switch_script(
     languages: &[String],
     origin: &str,
     target: &str,
+    pages: Option<&HashMap<String, String>>,
 ) -> String {
     let source = include_str!("switch.js");
     let quoted: Vec<String> = languages.iter().map(|lang| json_string(lang)).collect();
+    // The pages that have copies, by key, with the path their copies have:
+    // `null` for a built site, where every page has its copies.
+    let pages = match pages {
+        Some(pages) => format!(
+            "{{ {} }}",
+            pages
+                .iter()
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .map(|(key, path)| format!("{}: {}", json_string(key), json_string(path)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "null".to_string(),
+    };
     let config = format!(
-        "{{ from: {}, languages: [{}], origin: {}, target: {}, style: {}, flags: {} }}",
+        "{{ from: {}, languages: [{}], origin: {}, target: {}, style: {}, flags: {}, pages: {pages} }}",
         json_string(&options.from),
         quoted.join(", "),
         json_string(origin),
@@ -94,6 +110,9 @@ pub struct Remote {
     pub target: String,
     /// Each page read, as (file in `dir`, address path).
     pub pages: BTreeMap<String, String>,
+    /// Address paths that redirected to a page read, with that page's path:
+    /// links to them lead to that page's copy.
+    pub aliases: BTreeMap<String, String>,
     /// Where the copies are written: `<out>/<lang>/`, each ready to be served
     /// at its target address.
     pub out: PathBuf,
@@ -109,7 +128,7 @@ impl Remote {
 
     /// A page's path as a key: decoded, without its trailing slash.
     fn key(path: &str) -> String {
-        let decoded = percent_decode(path);
+        let decoded = percent_decoded(path);
         let trimmed = decoded.trim_end_matches('/');
         if trimmed.is_empty() {
             "/".to_string()
@@ -337,7 +356,7 @@ fn base_path(base: &str) -> String {
 /// The page a site path (relative to the site root, no leading slash, no
 /// query) is, if any: the file itself, `x.html` for `x`, `x/index.html`.
 fn page_at(path: &str, pages: &HashSet<String>) -> Option<String> {
-    let path = percent_decode(path.trim_start_matches('/'));
+    let path = percent_decoded(path.trim_start_matches('/'));
     let path = path.as_str();
     let candidates = if path.is_empty() || path.ends_with('/') {
         vec![format!("{path}index.html")]
@@ -355,7 +374,7 @@ fn page_at(path: &str, pages: &HashSet<String>) -> Option<String> {
 
 /// `text` with its `%XX` escapes decoded (`my%20page` is `my page`); an
 /// escape that is not UTF-8 is kept as written.
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -668,10 +687,11 @@ pub fn translate_site(
         .remote
         .iter()
         .flat_map(|remote| {
-            remote
-                .pages
-                .values()
-                .map(|path| (Remote::key(path), path.clone()))
+            let pages = remote.pages.values().map(|path| (path, path));
+            pages
+                .chain(remote.aliases.iter())
+                .map(|(from, path)| (Remote::key(from), path.clone()))
+                .collect::<Vec<_>>()
         })
         .collect();
     let rewrite = |url: &str, link: bool, page: &str, lang: &str| -> Option<String> {
@@ -818,7 +838,7 @@ pub fn translate_site(
             write_file(&out.join(lang).join(page_path), &page.html())?;
         }
         if let (Some((origin, target)), Some(remote)) = (&switch_setup, &options.remote) {
-            let script = switch_script(options, &languages, origin, target);
+            let script = switch_script(options, &languages, origin, target, Some(&read));
             write_file(&remote.out.join(lang).join(SWITCH_FILE), &script)?;
         }
         report.seconds = started.elapsed().as_secs_f64();
@@ -845,7 +865,7 @@ pub fn translate_site(
         if let Some((origin, target)) = &switch_setup {
             write_file(
                 &options.dir.join(SWITCH_FILE),
-                &switch_script(options, &languages, origin, target),
+                &switch_script(options, &languages, origin, target, None),
             )?;
         }
     }

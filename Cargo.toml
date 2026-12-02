@@ -49,6 +49,9 @@ wasm-bindgen = { version = "0.2.130", optional = true }
 
 # HTML parsing and editing for the `html` feature (html5ever underneath).
 dom_query = { version = "0.30", optional = true }
+# Pages of a live site in older encodings (ISO-8859-1, Windows-1252...), for
+# the `cli` feature.
+encoding_rs = { version = "0.8", optional = true }
 
 [features]
 # Fast by default. `gemmology` requests the SIMD kernel; build.rs compiles it for
@@ -139,7 +142,7 @@ wasm = ["dep:wasm-bindgen", "discovery", "html", "icu-segmenter"]
 # The `lingojet` command: translate a built website into other languages
 # (`lingojet site dist --from fr --to en,de`), downloading the models it needs,
 # with a translation memory (`src/site.rs`, `src/bin/lingojet.rs`).
-cli = ["html", "net", "threads", "icu-segmenter"]
+cli = ["html", "net", "threads", "icu-segmenter", "dep:encoding_rs"]
 
 # Unicode sentence segmentation for `Engine::translate_long` / `translate_segmented`
 # via `icu_segmenter` (UAX #29, CJK-capable). Off by default at the crate level: the

@@ -33,7 +33,7 @@ fn site() -> Vec<(&'static str, &'static str, &'static str)> {
             "/",
             "text/html; charset=utf-8",
             r#"<!doctype html><html lang="en"><head><title>Welcome</title><link rel="stylesheet" href="/wp-content/style.css"><link rel="canonical" href="http://HOST/"></head>
-<body><nav><a href="/">Home</a> <a href="/about">About us</a> <a href="/blog/first-post/">Blog</a> <a href="/private/admin">Admin</a> <a href="https://elsewhere.example/">Partner</a></nav>
+<body><nav><a href="/">Home</a> <a href="/about">About us</a> <a href="/blog/first-post/">Blog</a> <a href="/private/admin">Admin</a> <a href="/old-about">Old</a> <a href="/broken">Broken</a> <a href="https://elsewhere.example/">Partner</a></nav>
 <p>Read <a href="/about#team">our story</a> today.</p><img src="/wp-content/uploads/logo.png" alt="Our logo"><a href="/wp-content/guide.pdf">Guide</a></body></html>"#,
         ),
         (
@@ -57,6 +57,8 @@ fn site() -> Vec<(&'static str, &'static str, &'static str)> {
             "<html><body><p>Secret page.</p></body></html>",
         ),
         ("/wp-content/guide.pdf", "application/pdf", "%PDF"),
+        ("/old-about", "REDIRECT", "/about"),
+        ("/broken", "ERROR", ""),
     ]
 }
 
@@ -86,6 +88,13 @@ fn serve() -> String {
                 header.clear();
             }
             let response = match site().into_iter().find(|(p, _, _)| *p == path) {
+                Some((_, "REDIRECT", location)) => format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                Some((_, "ERROR", _)) => {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
                 Some((_, kind, body)) => {
                     let body = body.replace("HOST", &host);
                     format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
@@ -141,6 +150,13 @@ fn a_live_site_is_read_and_translated_into_a_standalone_copy() {
     }
     assert!(crawled.pages.contains_key("blog/first-post/index.html"));
     assert!(crawled.pages.contains_key("about/index.html"));
+    // An address that redirects is the page it leads to; a page in error is skipped.
+    assert_eq!(
+        crawled.aliases.get("/old-about").map(String::as_str),
+        Some("/about"),
+        "{:?}",
+        crawled.aliases
+    );
 
     let options = SiteOptions {
         dir: source,
@@ -153,6 +169,7 @@ fn a_live_site_is_read_and_translated_into_a_standalone_copy() {
             origin: crawled.origin.clone(),
             target: "https://{lang}.example.test".to_string(),
             pages: crawled.pages,
+            aliases: crawled.aliases,
             out: dir.join("out"),
         }),
         switch: true,
@@ -172,6 +189,14 @@ fn a_live_site_is_read_and_translated_into_a_standalone_copy() {
     );
     assert!(
         home.contains(r#"href="https://fr.example.test/blog/first-post/""#),
+        "{home}"
+    );
+    assert!(
+        !home.contains("/old-about"),
+        "the redirect leads to the copy of its page: {home}"
+    );
+    assert!(
+        home.contains(&format!(r#"href="{origin}/broken""#)),
         "{home}"
     );
     // Images, styles, files and pages not read stay on the site; other sites are left alone.
@@ -232,9 +257,10 @@ fn a_live_site_is_read_and_translated_into_a_standalone_copy() {
     );
     assert!(switch.contains(r#"languages: ["en", "fr"]"#), "{switch}");
     assert!(
-        switch.contains(r#"style: "both", flags: "en:us""#),
+        switch.contains(r#"style: "both", flags: "en:us", pages: { "/": "/", "/about": "/about""#),
         "{switch}"
     );
+    assert!(switch.contains(r#""/old-about": "/about""#), "{switch}");
     assert!(
         home.contains(r#"<script src="https://fr.example.test/lingojet-switch.js" defer"#),
         "{home}"

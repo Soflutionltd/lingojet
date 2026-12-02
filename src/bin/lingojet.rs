@@ -1,10 +1,11 @@
 //! The `lingojet` command (feature `cli`).
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use lingojet::cache::Cache;
-use lingojet::crawl::{crawl, origin_of, Fetched};
+use lingojet::crawl::{crawl, decode, origin_of, Fetched};
 use lingojet::engine::Translation;
 use lingojet::fetch::NetworkFetch;
 use lingojet::loader::load_translation;
@@ -145,13 +146,30 @@ fn parse(args: &[String]) -> Result<Args, String> {
     })
 }
 
-/// Where the pages of a live site are kept between runs: in the memory folder.
+/// The largest page read, in bytes.
+const MAX_PAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Where the pages of a live site are kept between runs: in the memory
+/// folder, under its host (anything but letters, digits, `.` and `-` as `_`).
 fn source_dir(memory: &std::path::Path, origin: &str) -> PathBuf {
-    let host = origin
+    let host: String = origin
         .split("://")
         .nth(1)
         .unwrap_or(origin)
-        .replace(':', "_");
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let host = if host.starts_with('.') {
+        format!("_{host}")
+    } else {
+        host
+    };
     memory.join("source").join(host)
 }
 
@@ -167,13 +185,23 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Option<Fetched>, String> {
             {
                 return Ok(None);
             }
-            let body = response
-                .into_string()
+            let charset = response.header("content-type").unwrap_or("").to_string();
+            let mut bytes = Vec::new();
+            response
+                .into_reader()
+                .take(MAX_PAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
                 .map_err(|error| format!("{url}: {error}"))?;
+            if bytes.len() as u64 > MAX_PAGE_BYTES {
+                return Err(format!(
+                    "{url}: larger than {} MB",
+                    MAX_PAGE_BYTES / 1024 / 1024
+                ));
+            }
             Ok(Some(Fetched {
                 url: final_url,
                 content_type,
-                body,
+                body: decode(&bytes, &charset),
             }))
         }
         Err(ureq::Error::Status(code, _)) if (400..500).contains(&code) => Ok(None),
@@ -211,6 +239,7 @@ fn read_live_site(args: &Args, origin: &str) -> Result<Remote, String> {
         origin: crawled.origin,
         target,
         pages: crawled.pages,
+        aliases: crawled.aliases,
         out: args.out.clone(),
     })
 }
