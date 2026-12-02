@@ -192,6 +192,38 @@ jobs:
           cargo run --release --example translate_lines -- models/enfr < packages/lingojet/test/texts.txt > native.txt
           node packages/lingojet/test/parity.mjs models/enfr packages/lingojet/test/texts.txt native.txt
 
+  swift:
+    runs-on: macos-latest
+    env:
+      LINGOJET_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: test-models-${{ hashFiles('scripts/fetch_test_models.py') }}
+      - name: Test models
+        run: python scripts/fetch_test_models.py
+      - name: The interface the bindings share
+        run: cargo test -p lingojet-ffi
+      - name: Build the XCFramework
+        run: bindings/apple/build.sh
+      - name: The generated Swift is the one committed
+        run: git diff --exit-code bindings/apple/Sources
+      - name: Swift tests on macOS
+        run: swift test
+      - name: Swift tests on the iOS simulator
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for r, ds in json.load(sys.stdin)["devices"].items() if "iOS" in r for d in ds if d["name"].startswith("iPhone")))')
+          xcodebuild test -scheme Lingojet -destination "platform=iOS Simulator,id=$device"
+
   checks:
     runs-on: ubuntu-latest
     steps:
