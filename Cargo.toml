@@ -129,6 +129,11 @@ net = ["download", "dep:ureq"]
 # go back around the words they covered, through the model's alignment.
 html = ["dep:dom_query"]
 
+# The `lingojet` command: translate a built website into other languages
+# (`lingojet site dist --from fr --to en,de`), downloading the models it needs,
+# with a translation memory (`src/site.rs`, `src/bin/lingojet.rs`).
+cli = ["html", "net", "threads", "icu-segmenter"]
+
 # Unicode sentence segmentation for `Engine::translate_long` / `translate_segmented`
 # via `icu_segmenter` (UAX #29, CJK-capable). Off by default at the crate level: the
 # segmentation logic and the built-in `BasicSegmenter` fallback are always compiled;
@@ -154,6 +159,11 @@ cc = "1"
 # native `cargo test` dependency graph unchanged.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+[[bin]]
+name = "lingojet"
+path = "src/bin/lingojet.rs"
+required-features = ["cli"]
 
 [[example]]
 name = "kernels"

@@ -85,4 +85,6 @@ pub mod fetch;
 pub mod lang;
 #[cfg(feature = "download")]
 pub mod loader;
-
+/// Translate a built website into other languages (feature `cli`).
+#[cfg(feature = "cli")]
+pub mod site;

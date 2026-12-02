@@ -1,0 +1,599 @@
+//! Translate a built website (feature `cli`): every HTML page of a folder,
+//! into one sub-folder per language (`dist/en/`, `dist/de/`...), with a
+//! translation memory so that a sentence is translated once.
+//!
+//! - Links between pages lead to the same language (`/about` becomes
+//!   `/en/about` on an English page); files that are not pages (images,
+//!   scripts, PDFs) are reached where they are.
+//! - With a site URL, every page lists its other languages
+//!   (`<link rel="alternate" hreflang>`), the originals included.
+//! - The memory (`memory.json` in the memory folder) maps each fragment of the
+//!   site to its translation, per language: a later run translates only what is
+//!   new, and drops what the site no longer has. `corrections.json`, next to
+//!   it, holds translations written by hand: they win over the model, and are
+//!   never overwritten.
+//! - A SvelteKit page gets `data-sveltekit-reload` on its body: a link then
+//!   loads the translated page, instead of the client router rendering the
+//!   original one.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use tinyjson::JsonValue;
+
+use crate::engine::Translation;
+use crate::html::{translate_fragments, Page};
+
+/// What to translate, and how.
+pub struct SiteOptions {
+    /// The built site.
+    pub dir: PathBuf,
+    /// The language it is written in.
+    pub from: String,
+    /// The languages to translate it into.
+    pub to: Vec<String>,
+    /// The address of the site (`https://example.com`), for the alternate
+    /// language links; without it, none are written.
+    pub site_url: Option<String>,
+    /// The path the site is served under (`/` at the root, `/docs` under it).
+    pub base: String,
+    /// The folder of the translation memory and the corrections.
+    pub memory_dir: PathBuf,
+}
+
+/// What a language took.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct LanguageReport {
+    pub lang: String,
+    pub pages: usize,
+    /// Distinct fragments of the site.
+    pub fragments: usize,
+    /// Translated by the model in this run.
+    pub translated: usize,
+    /// Taken from the memory.
+    pub remembered: usize,
+    /// Taken from the corrections.
+    pub corrected: usize,
+    pub seconds: f64,
+}
+
+/// A memory: per language, fragment to translation.
+type Memory = BTreeMap<String, BTreeMap<String, String>>;
+
+const MEMORY_FILE: &str = "memory.json";
+const CORRECTIONS_FILE: &str = "corrections.json";
+
+fn valid_lang(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang.len() <= 16
+        && lang
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The HTML pages under `dir`, relative, with `/` separators, sorted; the
+/// language folders `skip` holds at the top are left out, and so are hidden
+/// folders and `node_modules`.
+fn pages(dir: &Path, skip: &[String]) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    let mut folders = vec![(dir.to_path_buf(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        let entries =
+            std::fs::read_dir(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("{}: {error}", folder.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = entry
+                .file_type()
+                .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+            let relative = format!("{prefix}{name}");
+            if kind.is_dir() {
+                let top_language = prefix.is_empty() && skip.contains(&name);
+                if !top_language && !name.starts_with('.') && name != "node_modules" {
+                    folders.push((entry.path(), format!("{relative}/")));
+                }
+            } else if kind.is_file() && (name.ends_with(".html") || name.ends_with(".htm")) {
+                found.push(relative);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn read_json(path: &Path) -> Result<Option<JsonValue>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text
+            .parse::<JsonValue>()
+            .map(Some)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// `{"en": {"fragment": "translation"}}` from a JSON object.
+fn languages_of(value: &JsonValue, path: &Path) -> Result<Memory, String> {
+    let JsonValue::Object(languages) = value else {
+        return Err(format!(
+            "{}: expected an object of languages",
+            path.display()
+        ));
+    };
+    let mut memory = Memory::new();
+    for (lang, entries) in languages {
+        let JsonValue::Object(entries) = entries else {
+            return Err(format!("{}: \"{lang}\" is not an object", path.display()));
+        };
+        let mut map = BTreeMap::new();
+        for (source, target) in entries {
+            let JsonValue::String(target) = target else {
+                return Err(format!(
+                    "{}: a translation in \"{lang}\" is not a string",
+                    path.display()
+                ));
+            };
+            map.insert(source.clone(), target.clone());
+        }
+        memory.insert(lang.clone(), map);
+    }
+    Ok(memory)
+}
+
+/// The memory, if it was made from `from`.
+fn read_memory(dir: &Path, from: &str) -> Result<Memory, String> {
+    let path = dir.join(MEMORY_FILE);
+    let Some(value) = read_json(&path)? else {
+        return Ok(Memory::new());
+    };
+    let JsonValue::Object(fields) = &value else {
+        return Err(format!("{}: expected an object", path.display()));
+    };
+    if !matches!(fields.get("from"), Some(JsonValue::String(source)) if source == from) {
+        return Ok(Memory::new());
+    }
+    match fields.get("translations") {
+        Some(translations) => languages_of(translations, &path),
+        None => Ok(Memory::new()),
+    }
+}
+
+fn read_corrections(dir: &Path) -> Result<Memory, String> {
+    let path = dir.join(CORRECTIONS_FILE);
+    match read_json(&path)? {
+        Some(value) => languages_of(&value, &path),
+        None => Ok(Memory::new()),
+    }
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The memory as JSON, sorted and one entry per line, for readable diffs.
+fn memory_json(from: &str, memory: &Memory) -> String {
+    let mut out = format!(
+        "{{\n  \"from\": {},\n  \"translations\": {{",
+        json_string(from)
+    );
+    for (index, (lang, entries)) in memory.iter().enumerate() {
+        out.push_str(if index == 0 { "\n" } else { ",\n" });
+        out.push_str(&format!("    {}: {{", json_string(lang)));
+        for (entry, (source, target)) in entries.iter().enumerate() {
+            out.push_str(if entry == 0 { "\n" } else { ",\n" });
+            out.push_str(&format!(
+                "      {}: {}",
+                json_string(source),
+                json_string(target)
+            ));
+        }
+        out.push_str(if entries.is_empty() { "}" } else { "\n    }" });
+    }
+    out.push_str(if memory.is_empty() {
+        "}\n}\n"
+    } else {
+        "\n  }\n}\n"
+    });
+    out
+}
+
+fn write_file(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    std::fs::write(path, contents).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// `base` as `/` or `/path/` (leading and trailing slash).
+fn base_path(base: &str) -> String {
+    let trimmed = base.trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{trimmed}/")
+    }
+}
+
+/// The page a site path (relative to the site root, no leading slash, no
+/// query) is, if any: the file itself, `x.html` for `x`, `x/index.html`.
+fn page_at(path: &str, pages: &HashSet<String>) -> Option<String> {
+    let path = path.trim_start_matches('/');
+    let candidates = if path.is_empty() || path.ends_with('/') {
+        vec![format!("{path}index.html")]
+    } else {
+        vec![
+            path.to_string(),
+            format!("{path}.html"),
+            format!("{path}/index.html"),
+        ]
+    };
+    candidates
+        .into_iter()
+        .find(|candidate| pages.contains(candidate))
+}
+
+/// `relative` resolved against the folder `folder` ("" or "blog/"), with `.`
+/// and `..` applied; `None` when it climbs above the site root.
+fn resolve(folder: &str, relative: &str) -> Option<String> {
+    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    let trailing = relative.ends_with('/') || relative.ends_with("/.") || relative.ends_with("/..");
+    for part in relative.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut path = parts.join("/");
+    if trailing && !path.is_empty() {
+        path.push('/');
+    }
+    Some(path)
+}
+
+/// Whether `url` leaves the site's paths alone: a fragment, a scheme
+/// (`https:`, `mailto:`, `data:`), or protocol-relative.
+fn external(url: &str) -> bool {
+    if url.is_empty() || url.starts_with('#') || url.starts_with("//") {
+        return true;
+    }
+    match url.find(':') {
+        Some(colon) => !url[..colon].contains(['/', '?', '#']),
+        None => false,
+    }
+}
+
+/// Rewrite one URL of the page `page` ("blog/a.html") for its copy in `lang`.
+fn rewrite_url(
+    url: &str,
+    link: bool,
+    page: &str,
+    lang: &str,
+    base: &str,
+    pages: &HashSet<String>,
+) -> Option<String> {
+    if external(url) {
+        return None;
+    }
+    let cut = url.find(['?', '#']).unwrap_or(url.len());
+    let (path, rest) = url.split_at(cut);
+    let folder = page.rfind('/').map_or("", |slash| &page[..=slash]);
+    if let Some(absolute) = path.strip_prefix('/') {
+        // From the site root: only links to pages change.
+        let inside = format!("/{absolute}");
+        let local = inside.strip_prefix(base.trim_end_matches('/'))?;
+        if link && page_at(local, pages).is_some() {
+            return Some(format!(
+                "{base}{lang}/{}{rest}",
+                local.trim_start_matches('/')
+            ));
+        }
+        return None;
+    }
+    let target = resolve(folder, path)?;
+    if link && (path.is_empty() || page_at(&target, pages).is_some()) {
+        // Another page: its copy in `lang` sits at the same relative place.
+        return None;
+    }
+    // A file: one folder further up than before.
+    let depth = folder.matches('/').count();
+    Some(format!("{}{target}{rest}", "../".repeat(depth + 1)))
+}
+
+/// The address of `page` in `lang` (`None`: the original).
+fn page_url(site: &str, base: &str, lang: Option<&str>, page: &str) -> String {
+    let path = page.strip_suffix("index.html").unwrap_or(page);
+    let prefix = lang.map(|lang| format!("{lang}/")).unwrap_or_default();
+    format!("{}{base}{prefix}{path}", site.trim_end_matches('/'))
+}
+
+/// Translate the site in `options`: `load(from, to)` gives the translation of a
+/// language (called only for a language with something new to translate),
+/// `progress` hears what is going on.
+pub fn translate_site(
+    options: &SiteOptions,
+    load: &dyn Fn(&str, &str) -> Result<Translation, String>,
+    progress: &dyn Fn(&str),
+) -> Result<Vec<LanguageReport>, String> {
+    let from = options.from.as_str();
+    if !valid_lang(from) {
+        return Err(format!("not a language code: {from:?}"));
+    }
+    if options.to.is_empty() {
+        return Err("no language to translate into".to_string());
+    }
+    for lang in &options.to {
+        if !valid_lang(lang) {
+            return Err(format!("not a language code: {lang:?}"));
+        }
+        if lang == from {
+            return Err(format!("{lang} is the language of the site"));
+        }
+    }
+    let base = base_path(&options.base);
+    let memory = read_memory(&options.memory_dir, from)?;
+    let corrections = read_corrections(&options.memory_dir)?;
+    // The language folders of this run and of earlier ones are output, not
+    // pages to translate.
+    let outputs: Vec<String> = options
+        .to
+        .iter()
+        .chain(memory.keys())
+        .chain(corrections.keys())
+        .cloned()
+        .collect();
+    let list = pages(&options.dir, &outputs)?;
+    if list.is_empty() {
+        return Err(format!("no HTML page in {}", options.dir.display()));
+    }
+    let page_set: HashSet<String> = list.iter().cloned().collect();
+    let sources: Vec<(String, String)> = list
+        .iter()
+        .map(|page| {
+            let path = options.dir.join(page);
+            std::fs::read_to_string(&path)
+                .map(|html| (page.clone(), html))
+                .map_err(|error| format!("{}: {error}", path.display()))
+        })
+        .collect::<Result<_, _>>()?;
+    let svelte_kit = |html: &str| html.contains("__sveltekit") || html.contains("data-sveltekit-");
+
+    // The languages left out of this run keep their memory.
+    let mut next_memory: Memory = memory
+        .iter()
+        .filter(|(lang, _)| !options.to.contains(lang))
+        .map(|(lang, entries)| (lang.clone(), entries.clone()))
+        .collect();
+    let mut reports = Vec::new();
+
+    let alternates = |page: &str| -> Option<Vec<(String, String)>> {
+        let site = options.site_url.as_deref()?;
+        let mut links = vec![(from.to_string(), page_url(site, &base, None, page))];
+        for lang in &options.to {
+            links.push((lang.clone(), page_url(site, &base, Some(lang), page)));
+        }
+        links.push(("x-default".to_string(), page_url(site, &base, None, page)));
+        Some(links)
+    };
+
+    for lang in &options.to {
+        let started = Instant::now();
+        let mut report = LanguageReport {
+            lang: lang.clone(),
+            pages: sources.len(),
+            ..LanguageReport::default()
+        };
+        let mut units: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (_, html) in &sources {
+            for unit in Page::parse(html).units() {
+                if seen.insert(unit.clone()) {
+                    units.push(unit);
+                }
+            }
+        }
+        report.fragments = units.len();
+        let fixed = corrections.get(lang);
+        let known = memory.get(lang);
+        let mut translations: HashMap<String, String> = HashMap::new();
+        let mut kept: BTreeMap<String, String> = BTreeMap::new();
+        let mut missing: Vec<&str> = Vec::new();
+        for unit in &units {
+            if let Some(text) = fixed.and_then(|fixed| fixed.get(unit)) {
+                translations.insert(unit.clone(), text.clone());
+                report.corrected += 1;
+            } else if let Some(text) = known.and_then(|known| known.get(unit)) {
+                translations.insert(unit.clone(), text.clone());
+                kept.insert(unit.clone(), text.clone());
+                report.remembered += 1;
+            } else {
+                missing.push(unit);
+            }
+        }
+        if !missing.is_empty() {
+            progress(&format!("{lang}: loading the {from}→{lang} model"));
+            let translation = load(from, lang)?;
+            progress(&format!("{lang}: translating {} fragments", missing.len()));
+            let done = translate_fragments(&translation, &missing);
+            for (unit, text) in missing.iter().zip(done) {
+                translations.insert(unit.to_string(), text.clone());
+                kept.insert(unit.to_string(), text);
+            }
+            report.translated = missing.len();
+        }
+        next_memory.insert(lang.clone(), kept);
+
+        for (page_path, html) in &sources {
+            let page = Page::parse(html);
+            page.translate(&translations, lang)
+                .map_err(|error| format!("{page_path}: {error}"))?;
+            page.rewrite_urls(&|tag, attribute, value| {
+                let link = matches!(
+                    (tag, attribute),
+                    ("a" | "area", "href") | ("form", "action")
+                );
+                if attribute == "srcset" {
+                    let entries: Vec<String> = value
+                        .split(',')
+                        .map(|entry| {
+                            let entry = entry.trim();
+                            let (url, size) = entry.split_once(' ').unwrap_or((entry, ""));
+                            let url = rewrite_url(url, false, page_path, lang, &base, &page_set)
+                                .unwrap_or_else(|| url.to_string());
+                            if size.is_empty() {
+                                url
+                            } else {
+                                format!("{url} {size}")
+                            }
+                        })
+                        .collect();
+                    return Some(entries.join(", "));
+                }
+                rewrite_url(value, link, page_path, lang, &base, &page_set)
+            });
+            if let Some(links) = alternates(page_path) {
+                page.set_alternates(&links);
+            }
+            if svelte_kit(html) {
+                page.set_body_attribute("data-sveltekit-reload", "");
+            }
+            write_file(&options.dir.join(lang).join(page_path), &page.html())?;
+        }
+        report.seconds = started.elapsed().as_secs_f64();
+        progress(&format!(
+            "{lang}: {} pages, {} fragments ({} translated, {} from memory, {} corrected) in {:.1} s",
+            report.pages, report.fragments, report.translated, report.remembered, report.corrected, report.seconds
+        ));
+        reports.push(report);
+    }
+
+    if options.site_url.is_some() {
+        for (page_path, html) in &sources {
+            let page = Page::parse(html);
+            if let Some(links) = alternates(page_path) {
+                page.set_alternates(&links);
+            }
+            write_file(&options.dir.join(page_path), &page.html())?;
+        }
+    }
+    write_file(
+        &options.memory_dir.join(MEMORY_FILE),
+        &memory_json(from, &next_memory),
+    )?;
+    Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(pages: &[&str]) -> HashSet<String> {
+        pages.iter().map(|page| page.to_string()).collect()
+    }
+
+    #[test]
+    fn links_to_pages_stay_in_the_language_and_files_stay_reachable() {
+        let pages = set(&["index.html", "about.html", "blog/index.html", "blog/a.html"]);
+        let at = |url, link, page| rewrite_url(url, link, page, "en", "/", &pages);
+        assert_eq!(
+            at("/about", true, "index.html").as_deref(),
+            Some("/en/about")
+        );
+        assert_eq!(
+            at("/blog/?p=2#top", true, "index.html").as_deref(),
+            Some("/en/blog/?p=2#top")
+        );
+        assert_eq!(at("/", true, "blog/a.html").as_deref(), Some("/en/"));
+        assert_eq!(at("/logo.png", false, "index.html"), None);
+        assert_eq!(at("/guide.pdf", true, "index.html"), None);
+        assert_eq!(at("a.html", true, "blog/index.html"), None);
+        assert_eq!(at("../about.html", true, "blog/a.html"), None);
+        assert_eq!(
+            at("img/x.png", false, "blog/a.html").as_deref(),
+            Some("../../blog/img/x.png")
+        );
+        assert_eq!(
+            at("style.css", false, "index.html").as_deref(),
+            Some("../style.css")
+        );
+        assert_eq!(
+            at("guide.pdf", true, "index.html").as_deref(),
+            Some("../guide.pdf")
+        );
+        assert_eq!(at("https://example.com/about", true, "index.html"), None);
+        assert_eq!(at("mailto:hi@example.com", true, "index.html"), None);
+        assert_eq!(at("#top", true, "index.html"), None);
+        assert_eq!(at("//cdn.example.com/x.js", false, "index.html"), None);
+    }
+
+    #[test]
+    fn a_site_under_a_path_keeps_it() {
+        let pages = set(&["index.html", "about.html"]);
+        let base = base_path("docs");
+        assert_eq!(base, "/docs/");
+        assert_eq!(
+            rewrite_url("/docs/about", true, "index.html", "de", &base, &pages).as_deref(),
+            Some("/docs/de/about")
+        );
+        assert_eq!(
+            rewrite_url("/other/about", true, "index.html", "de", &base, &pages),
+            None
+        );
+    }
+
+    #[test]
+    fn page_addresses_drop_index_html() {
+        assert_eq!(
+            page_url("https://example.com/", "/", None, "index.html"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            page_url("https://example.com", "/", Some("de"), "blog/index.html"),
+            "https://example.com/de/blog/"
+        );
+        assert_eq!(
+            page_url("https://example.com", "/docs/", Some("de"), "about.html"),
+            "https://example.com/docs/de/about.html"
+        );
+    }
+
+    #[test]
+    fn the_memory_round_trips_through_json() {
+        let mut memory = Memory::new();
+        memory.insert(
+            "en".to_string(),
+            BTreeMap::from([(
+                "Bonjour \"<b>toi</b>\"\n".to_string(),
+                "Hello \\ you\t".to_string(),
+            )]),
+        );
+        memory.insert("de".to_string(), BTreeMap::new());
+        let json = memory_json("fr", &memory);
+        let value: JsonValue = json.parse().expect("valid JSON");
+        let JsonValue::Object(fields) = &value else {
+            panic!("an object")
+        };
+        assert!(matches!(fields.get("from"), Some(JsonValue::String(from)) if from == "fr"));
+        let read =
+            languages_of(&fields["translations"], Path::new("memory.json")).expect("languages");
+        assert_eq!(read, memory);
+    }
+}
