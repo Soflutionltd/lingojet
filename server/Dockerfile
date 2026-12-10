@@ -11,6 +11,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY include ./include
 COPY vendor ./vendor
+COPY examples ./examples
 COPY bindings ./bindings
 COPY server ./server
 

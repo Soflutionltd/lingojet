@@ -6,5 +6,10 @@ models
 packages
 scripts
 tests
-examples
 node_modules
+bindings/**/target
+bindings/**/node_modules
+bindings/**/*.node
+bindings/**/*.so
+bindings/**/*.dylib
+bindings/**/*.a
