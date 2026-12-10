@@ -1,0 +1,10 @@
+.git
+target
+models
+.build
+.swiftpm
+packages
+scripts
+tests
+examples
+node_modules

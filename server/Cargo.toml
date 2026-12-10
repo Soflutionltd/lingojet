@@ -1,0 +1,13 @@
+[package]
+name = "lingojet-server"
+version = "0.1.0"
+edition = "2021"
+description = "Self-hosted HTTP translation server powered by Lingojet (native Rust + SIMD)."
+license = "MPL-2.0"
+
+[dependencies]
+lingojet = { path = "..", features = ["fast", "net", "html", "threads", "icu-segmenter"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

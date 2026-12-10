@@ -1,0 +1,53 @@
+services:
+  lingojet:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    container_name: lingojet-translate
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m
+    volumes:
+      - ./models:/models
+    cpus: "6.0"
+    mem_limit: "4096m"
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "4780"
+      LINGOJET_CACHE_DIR: "/models"
+      LINGOJET_THREADS: "6"
+      LINGOJET_MAX_CACHED_PAIRS: "6"
+      LINGOJET_MAX_CONCURRENT: "2"
+      LINGOJET_PRIORITY_TOKENS: "${LINGOJET_PRIORITY_TOKENS:-}"
+      LINGOJET_SITE_RPM: "${LINGOJET_SITE_RPM:-60}"
+      LINGOJET_SITE_DAILY_CHARS: "${LINGOJET_SITE_DAILY_CHARS:-200000}"
+      LINGOJET_GLOBAL_DAILY_CHARS: "${LINGOJET_GLOBAL_DAILY_CHARS:-5000000}"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: lingojet-translate-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN}"
+    depends_on:
+      lingojet:
+        condition: service_healthy
+    cpus: "0.5"
+    mem_limit: "256m"
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
