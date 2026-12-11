@@ -123,12 +123,7 @@ impl RateLimiter {
     }
 
     /// Check and reserve quota for `key` (`tier`) consuming `chars` characters.
-    pub fn check_and_consume(
-        &self,
-        key: &str,
-        tier: Tier,
-        chars: u64,
-    ) -> Result<(), RateLimitHit> {
+    pub fn check_and_consume(&self, key: &str, tier: Tier, chars: u64) -> Result<(), RateLimitHit> {
         let now = Instant::now();
         let today = utc_day_number();
         let window = Duration::from_secs(60);
@@ -147,7 +142,9 @@ impl RateLimiter {
             guard.buckets.retain(|_, b| b.day == today);
         }
 
-        if tier == Tier::Free && guard.global_chars.saturating_add(chars) > self.config.global_daily_chars {
+        if tier == Tier::Free
+            && guard.global_chars.saturating_add(chars) > self.config.global_daily_chars
+        {
             return Err(RateLimitHit {
                 retry_after_secs: seconds_until_next_utc_day(),
                 reason: "global daily quota reached",
@@ -156,16 +153,21 @@ impl RateLimiter {
 
         // Prevent unbounded bucket growth under IP spray attacks.
         if guard.buckets.len() > 20_000 && !guard.buckets.contains_key(key) {
-            guard
-                .buckets
-                .retain(|_, b| b.recent.back().is_some_and(|t| now.duration_since(*t) < window));
+            guard.buckets.retain(|_, b| {
+                b.recent
+                    .back()
+                    .is_some_and(|t| now.duration_since(*t) < window)
+            });
         }
 
-        let bucket = guard.buckets.entry(key.to_string()).or_insert_with(|| Bucket {
-            recent: VecDeque::new(),
-            day: today,
-            daily_chars: 0,
-        });
+        let bucket = guard
+            .buckets
+            .entry(key.to_string())
+            .or_insert_with(|| Bucket {
+                recent: VecDeque::new(),
+                day: today,
+                daily_chars: 0,
+            });
 
         if bucket.day != today {
             bucket.day = today;
@@ -230,15 +232,21 @@ mod tests {
         assert!(limiter.check_and_consume("site-a", Tier::Free, 40).is_ok());
         assert!(limiter.check_and_consume("site-a", Tier::Free, 40).is_ok());
         // 3rd request in 60s hits RPM.
-        let hit = limiter.check_and_consume("site-a", Tier::Free, 10).unwrap_err();
+        let hit = limiter
+            .check_and_consume("site-a", Tier::Free, 10)
+            .unwrap_err();
         assert_eq!(hit.reason, "per-minute rate limit exceeded");
 
         // Daily quota hit on another key.
         assert!(limiter.check_and_consume("site-b", Tier::Free, 80).is_ok());
-        let daily_hit = limiter.check_and_consume("site-b", Tier::Free, 30).unwrap_err();
+        let daily_hit = limiter
+            .check_and_consume("site-b", Tier::Free, 30)
+            .unwrap_err();
         assert_eq!(daily_hit.reason, "daily character quota exceeded");
 
         // Priority token is unaffected.
-        assert!(limiter.check_and_consume("prio", Tier::Priority, 500).is_ok());
+        assert!(limiter
+            .check_and_consume("prio", Tier::Priority, 500)
+            .is_ok());
     }
 }

@@ -84,10 +84,7 @@ fn security_headers(mut response: Response) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -110,7 +107,10 @@ fn normalize_lang(raw: &str) -> Option<String> {
 
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    value.strip_prefix("Bearer ").map(str::trim).filter(|s| !s.is_empty())
+    value
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn extract_client_key(headers: &HeaderMap, tier: Tier) -> String {
@@ -170,8 +170,14 @@ async fn languages(State(state): State<Arc<AppState>>) -> Response {
             })
             .into_response(),
         ),
-        Ok(Err(err)) => json_error(StatusCode::BAD_GATEWAY, format!("catalog unavailable: {err}")),
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("worker error: {err}")),
+        Ok(Err(err)) => json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("catalog unavailable: {err}"),
+        ),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("worker error: {err}"),
+        ),
     }
 }
 
@@ -216,7 +222,12 @@ async fn translate(
     let is_marked = match req.format.as_deref().unwrap_or("plain") {
         "plain" => false,
         "marked" => true,
-        _ => return json_error(StatusCode::BAD_REQUEST, "format must be 'plain' or 'marked'"),
+        _ => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "format must be 'plain' or 'marked'",
+            )
+        }
     };
 
     let tier = state.limiter.classify_token(extract_bearer(&headers));
@@ -293,30 +304,32 @@ async fn translate(
     let trg_clone = target.clone();
     let texts = req.texts;
 
-    let result = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Option<String>), String> {
-        let translation = pool.get_or_load(&src_clone, &trg_clone)?;
-        let pivot = translation.pivot().map(str::to_string);
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Option<String>), String> {
+            let translation = pool.get_or_load(&src_clone, &trg_clone)?;
+            let pivot = translation.pivot().map(str::to_string);
 
-        if !plain_indices.is_empty() {
-            let batch: Vec<&str> = plain_indices.iter().map(|&i| texts[i].as_str()).collect();
-            let translated = translation.translate_texts(&batch);
-            for (idx, tr) in plain_indices.into_iter().zip(translated) {
-                output[idx] = Some(tr);
+            if !plain_indices.is_empty() {
+                let batch: Vec<&str> = plain_indices.iter().map(|&i| texts[i].as_str()).collect();
+                let translated = translation.translate_texts(&batch);
+                for (idx, tr) in plain_indices.into_iter().zip(translated) {
+                    output[idx] = Some(tr);
+                }
             }
-        }
 
-        if !marked_indices.is_empty() {
-            let batch: Vec<&str> = marked_indices.iter().map(|&i| texts[i].as_str()).collect();
-            let translated = marked::translate_marked_batch(&translation, &batch);
-            for (idx, tr) in marked_indices.into_iter().zip(translated) {
-                output[idx] = Some(tr);
+            if !marked_indices.is_empty() {
+                let batch: Vec<&str> = marked_indices.iter().map(|&i| texts[i].as_str()).collect();
+                let translated = marked::translate_marked_batch(&translation, &batch);
+                for (idx, tr) in marked_indices.into_iter().zip(translated) {
+                    output[idx] = Some(tr);
+                }
             }
-        }
 
-        let final_out: Vec<String> = output.into_iter().map(|v| v.unwrap_or_default()).collect();
-        Ok((final_out, pivot))
-    })
-    .await;
+            let final_out: Vec<String> =
+                output.into_iter().map(|v| v.unwrap_or_default()).collect();
+            Ok((final_out, pivot))
+        })
+        .await;
 
     let duration_ms = started.elapsed().as_millis() as u64;
 
@@ -343,7 +356,10 @@ async fn translate(
             )
         }
         Ok(Err(err)) => {
-            let status = if err.contains("no route") || err.contains("unsupported") || err.contains("no model") {
+            let status = if err.contains("no route")
+                || err.contains("unsupported")
+                || err.contains("no model")
+            {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else {
                 StatusCode::BAD_GATEWAY
@@ -358,7 +374,10 @@ async fn translate(
             );
             json_error(status, err)
         }
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("worker error: {err}")),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("worker error: {err}"),
+        ),
     }
 }
 

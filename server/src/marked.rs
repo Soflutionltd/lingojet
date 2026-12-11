@@ -44,7 +44,10 @@ fn parse_marker(input: &str, start: usize) -> Option<(usize, String)> {
     let close = rest.find('>')?;
     let inner = &rest[1..close];
     let next = start + close + 1;
-    if inner.eq_ignore_ascii_case("br/") || inner.eq_ignore_ascii_case("br /") || inner.eq_ignore_ascii_case("br") {
+    if inner.eq_ignore_ascii_case("br/")
+        || inner.eq_ignore_ascii_case("br /")
+        || inner.eq_ignore_ascii_case("br")
+    {
         return Some((next, "<br>".to_string()));
     }
     if let Some(num) = inner.strip_prefix('/') {
@@ -152,7 +155,10 @@ fn marker_signature(text: &str) -> Vec<String> {
         if bytes[i] == b'<' {
             if let Some(rel) = text[i..].find('>') {
                 let inner = &text[i + 1..i + rel];
-                if inner.eq_ignore_ascii_case("br/") || inner.eq_ignore_ascii_case("br /") || inner.eq_ignore_ascii_case("br") {
+                if inner.eq_ignore_ascii_case("br/")
+                    || inner.eq_ignore_ascii_case("br /")
+                    || inner.eq_ignore_ascii_case("br")
+                {
                     tokens.push("<br/>".to_string());
                     i += rel + 1;
                     continue;

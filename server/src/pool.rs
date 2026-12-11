@@ -167,11 +167,7 @@ impl EnginePool {
 
     /// Non-blocking snapshot for `/health`.
     pub fn health_snapshot(&self) -> (Vec<String>, usize) {
-        let cached_pairs = self
-            .pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys();
+        let cached_pairs = self.pool.lock().unwrap_or_else(|e| e.into_inner()).keys();
         let languages_count = self
             .catalog
             .lock()
@@ -185,7 +181,12 @@ impl EnginePool {
     /// Fetch (or cold-load with SHA-256 verified disk cache + mmap) a `Translation` for `src->trg`.
     pub fn get_or_load(&self, src: &str, trg: &str) -> Result<Arc<Translation>, String> {
         let key = (src.to_string(), trg.to_string());
-        if let Some(found) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if let Some(found) = self
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return Ok(found);
         }
 
@@ -200,7 +201,12 @@ impl EnginePool {
         let _load_guard = pair_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // Double-check cache after acquiring the pair lock.
-        if let Some(found) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if let Some(found) = self
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return Ok(found);
         }
 
@@ -225,7 +231,10 @@ impl EnginePool {
             Ok(records) => match resolve_route(&records, src, trg)? {
                 Route::Direct { src, trg } => {
                     let files = ensure_model(&fetch, cache, &records, &src, &trg)?;
-                    Ok(Translation::Direct(load_engine_mmapped(&files, self.threads)?))
+                    Ok(Translation::Direct(load_engine_mmapped(
+                        &files,
+                        self.threads,
+                    )?))
                 }
                 Route::Pivot { src, pivot, trg } => {
                     let leg1 = ensure_model(&fetch, cache, &records, &src, &pivot)?;
@@ -240,7 +249,10 @@ impl EnginePool {
             Err(net_err) => {
                 // Offline disk-cache fallback.
                 if let Some(files) = cache.cached_model(src, trg) {
-                    return Ok(Translation::Direct(load_engine_mmapped(&files, self.threads)?));
+                    return Ok(Translation::Direct(load_engine_mmapped(
+                        &files,
+                        self.threads,
+                    )?));
                 }
                 if src != "en" && trg != "en" {
                     if let (Some(leg1), Some(leg2)) =
